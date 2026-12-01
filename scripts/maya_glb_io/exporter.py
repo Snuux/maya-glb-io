@@ -280,11 +280,11 @@ class _SceneBuilder(object):
                 transform, node, is_root=(parent_node_index is None)
             )
 
-        # Mesh shape under this transform?
-        shape = _first_mesh_shape(transform)
-        if shape is not None:
-            mesh_def = self._build_mesh(transform, shape, node_index)
-            if mesh_def is not None and mesh_def.primitives:
+        # Mesh shapes under this transform: all of them make one glTF mesh.
+        shapes = _mesh_shapes(transform)
+        if shapes:
+            mesh_def = self._build_mesh(transform, shapes, node_index)
+            if mesh_def.primitives:
                 node.mesh_index = len(self.meshes)
                 self.meshes.append(mesh_def)
 
@@ -344,9 +344,37 @@ class _SceneBuilder(object):
                 (q.x, q.y, q.z, q.w),
                 (s[0], s[1], s[2]))
 
-    def _build_mesh(self, transform, shape, mesh_node_index):
-        # type: (str, str, int) -> Optional[GX.MeshDef]
-        """Extract `shape` into a GX.MeshDef (one primitive per shadingGroup)."""
+    def _build_mesh(self, transform, shapes, mesh_node_index):
+        # type: (str, List[str], int) -> GX.MeshDef
+        """Extract every shape of `transform` into one GX.MeshDef (one primitive
+        per shape and shadingGroup). Skinned shapes share one joint list."""
+        mesh_def = GX.MeshDef(name=written_name(transform))
+        skin = {"influences": [], "bind_pre_matrices": []}
+        for shape in shapes:
+            self._add_shape(mesh_def, skin, shape)
+
+        # Every primitive of a mesh needs the same morph targets.
+        for prim in mesh_def.primitives:
+            if mesh_def.target_names and not prim.morph_targets:
+                prim.morph_targets = [{"POSITION": [0.0] * len(prim.positions)}
+                                      for _ in mesh_def.target_names]
+
+        # Queue a skin job for this mesh node once it has skinned primitives.
+        # shortcut: an unskinned shape next to a skinned one gets no JOINTS_0;
+        # pad it with weights on the root joint if such rigs turn up.
+        if any(p.joints for p in mesh_def.primitives):
+            self._skin_jobs.append({
+                "mesh_node_index": mesh_node_index,
+                "influences": skin["influences"],   # joint full paths
+                "bind_pre_matrices": skin["bind_pre_matrices"],
+                "name": written_name(transform) + "_skin",
+            })
+
+        return mesh_def
+
+    def _add_shape(self, mesh_def, skin, shape):
+        """Append the primitives of `shape` to `mesh_def`, its influences to
+        `skin`."""
         try:
             sel = om.MSelectionList()
             sel.add(shape)
@@ -355,7 +383,7 @@ class _SceneBuilder(object):
             om.MGlobal.displayWarning(
                 "[glb_io] export: can't resolve shape '%s': %s" % (shape, exc)
             )
-            return None
+            return
 
         mfn = om.MFnMesh(dag)
         shape_full = dag.fullPathName()
@@ -377,6 +405,14 @@ class _SceneBuilder(object):
         skin_info = None
         if self.export_skin:
             skin_info = self._extract_skin_weights(dag, shape_full)
+        slots = []      # this shape's influence index -> index in skin
+        if skin_info:
+            for joint, matrix in zip(skin_info["influences"],
+                                     skin_info["bind_pre_matrices"]):
+                if joint not in skin["influences"]:
+                    skin["influences"].append(joint)
+                    skin["bind_pre_matrices"].append(matrix)
+                slots.append(skin["influences"].index(joint))
 
         # Morph (blendShape) detection. Per-(original)-vertex POSITION deltas for
         # each blendShape target; reused across every primitive of this mesh.
@@ -384,11 +420,19 @@ class _SceneBuilder(object):
         if self.export_morph:
             morph_info = self._extract_morph_targets(dag, shape_full)
 
-        mesh_def = GX.MeshDef(name=written_name(transform))
         # Carry the mesh-level morph metadata (default weights + target names).
-        if morph_info:
+        # The first morphed shape sets the targets; the animation samples it.
+        if morph_info and not mesh_def.target_names:
             mesh_def.weights = morph_info["weights"]
             mesh_def.target_names = morph_info["target_names"]
+        elif morph_info and morph_info["target_names"] != mesh_def.target_names:
+            # shortcut: shapes with other targets than the first are written
+            # unmorphed; match targets by name if such meshes turn up.
+            om.MGlobal.displayWarning(
+                "[glb_io] export: '%s' has other morph targets than the first "
+                "shape of its transform; writing it without them" % shape_full
+            )
+            morph_info = None
 
         # We need the original mesh vertex id per unwelded face-vertex whenever
         # skin OR morph export is active (both map per-original-vertex data onto
@@ -409,6 +453,7 @@ class _SceneBuilder(object):
             # Skin attributes for this primitive's unwelded vertices.
             if skin_info and orig_vids:
                 self._attach_skin_attrs(prim, orig_vids, skin_info)
+                prim.joints = [slots[j] for j in prim.joints]
 
             # Morph-target deltas for this primitive's unwelded vertices.
             if morph_info and orig_vids:
@@ -419,17 +464,6 @@ class _SceneBuilder(object):
                 shader = _shader_for_sg(sg_name)
                 prim.material_index = self._intern_material(shader, sg_name)
             mesh_def.primitives.append(prim)
-
-        # Queue a skin job for this mesh node once it has skinned primitives.
-        if skin_info and any(p.joints for p in mesh_def.primitives):
-            self._skin_jobs.append({
-                "mesh_node_index": mesh_node_index,
-                "influences": skin_info["influences"],   # joint full paths
-                "bind_pre_matrices": skin_info["bind_pre_matrices"],
-                "name": written_name(transform) + "_skin",
-            })
-
-        return mesh_def
 
     def _intern_material(self, shader, sg_name):
         """Resolve+dedupe a Maya shader into the export's materials list.
@@ -1053,17 +1087,18 @@ class _SceneBuilder(object):
         return anim
 
     def _blendshape_for_node(self, transform_full):
-        """(blendShape, [weight group indices]) of the mesh under
+        """(blendShape, [weight group indices]) of the first morphed shape under
         `transform_full`, or None. The index order is the glTF morph-target
         order, matching how the mesh's targets are exported."""
-        shape = _first_mesh_shape(transform_full)
-        if shape is None:
-            return None
-        try:
-            history = cmds.listHistory(shape) or []
-            blendshapes = cmds.ls(history, type="blendShape") or []
-        except Exception:
-            return None
+        blendshapes = []
+        for shape in _mesh_shapes(transform_full):
+            try:
+                history = cmds.listHistory(shape) or []
+                blendshapes = cmds.ls(history, type="blendShape") or []
+            except Exception:
+                return None
+            if blendshapes:
+                break
         if not blendshapes:
             return None
         bs = blendshapes[0]
@@ -1280,10 +1315,9 @@ def _scene_name():
     return os.path.splitext(base)[0]
 
 
-def _first_mesh_shape(transform):
-    shapes = cmds.listRelatives(transform, shapes=True, fullPath=True,
-                                type="mesh", noIntermediate=True) or []
-    return shapes[0] if shapes else None
+def _mesh_shapes(transform):
+    return cmds.listRelatives(transform, shapes=True, fullPath=True,
+                              type="mesh", noIntermediate=True) or []
 
 
 # ---------------------------------------------------------------------------

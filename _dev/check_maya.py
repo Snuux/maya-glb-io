@@ -615,6 +615,42 @@ def check_normals():
     print("normals ok")
 
 
+def check_shapes():
+    """Every shape of a transform is written, each skinned shape on its own joints."""
+    cmds.file(new=True, force=True)
+    body = cmds.polyCube(name="body", constructionHistory=False)[0]
+    extra = cmds.polySphere(name="extra", subdivisionsX=8, subdivisionsY=6,
+                            constructionHistory=False)[0]
+    cmds.parent(cmds.listRelatives(extra, shapes=True, fullPath=True)[0], body,
+                shape=True, relative=True)
+    cmds.delete(extra)
+    cube_shape, sphere_shape = cmds.listRelatives(body, shapes=True, fullPath=True)
+    smile = cmds.polySphere(name="smile", subdivisionsX=8, subdivisionsY=6,
+                            constructionHistory=False)[0]
+    cmds.move(0, 5, 0, smile + ".vtx[0]", relative=True)
+    cmds.blendShape(smile, sphere_shape)
+    cmds.delete(smile)
+    for name, shape in (("left", cube_shape), ("right", sphere_shape)):
+        cmds.select(clear=True)
+        cmds.joint(name=name)
+        cmds.skinCluster(name, shape, toSelectedBones=True)
+    gltf = exported(cmds.ls(body, "left", "right", long=True), "two_shapes.glb")
+    doc = gltf.doc
+    skinned = [n for n in doc["nodes"] if n.get("name") == "body"][0]
+    joint_names = [doc["nodes"][i]["name"] for i in doc["skins"][skinned["skin"]]["joints"]]
+    used = {}
+    for prim in doc["meshes"][skinned["mesh"]]["primitives"]:
+        attrs = prim["attributes"]
+        names = set()
+        for joints, weights in zip(gltf.read_accessor(attrs["JOINTS_0"]),
+                                   gltf.read_accessor(attrs["WEIGHTS_0"])):
+            names.update(joint_names[j] for j, w in zip(joints, weights) if w > 0)
+        used[len(gltf.read_accessor(prim["indices"])) // 3] = names
+        assert len(prim.get("targets", [])) == 1, "every primitive needs the morph target"
+    assert used == {12: {"left"}, 80: {"right"}}, used
+    print("shapes ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -628,6 +664,7 @@ def main():
     check_face_materials()
     check_colors()
     check_normals()
+    check_shapes()
     print("SUCCESS")
 
 
