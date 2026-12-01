@@ -467,16 +467,8 @@ class _SceneBuilder(object):
         ]
         more_uvs = [[] for _ in more_sets]
 
-        # Vertex colour set (if any).
-        color_set_name = None
-        try:
-            color_sets = cmds.polyColorSet(
-                dag.fullPathName(), query=True, allColorSets=True
-            ) or []
-            if color_sets:
-                color_set_name = color_sets[0]
-        except (RuntimeError, ImportError):
-            color_set_name = None
+        # The current colour set is COLOR_0, as Maya shows it.
+        has_colors = mfn.numColorSets > 0 and bool(mfn.currentColorSetName())
 
         # Normal matrix for baking (inverse-transpose of world for directions).
         normal_mat = None
@@ -560,9 +552,9 @@ class _SceneBuilder(object):
                             out.extend([0.0, 0.0])
 
                     # COLOR_0
-                    if color_set_name:
+                    if has_colors:
                         colors.extend(_face_vertex_color(
-                            mfn, face_idx, vg, color_set_name
+                            poly_iter, _find_local_face_vertex(poly_iter, vg)
                         ))
 
                     # Track the original mesh vertex id for skin-weight lookup.
@@ -1327,14 +1319,12 @@ def _shader_for_sg(sg_name):
 # Mesh math helpers (adapted from _glb_writer.py)
 # ---------------------------------------------------------------------------
 
-def _face_vertex_color(mfn, face_idx, vertex_idx, color_set_name):
-    if not color_set_name:
+def _face_vertex_color(poly_iter, local_vertex):
+    """The current colour set's colour at a face corner; white if unpainted."""
+    if not poly_iter.hasColor(local_vertex):
         return [1.0, 1.0, 1.0, 1.0]
-    try:
-        c = mfn.getFaceVertexColor(face_idx, vertex_idx, color_set_name)
-        return [c.r, c.g, c.b, c.a]
-    except (RuntimeError, IndexError):
-        return [1.0, 1.0, 1.0, 1.0]
+    c = poly_iter.getColor(local_vertex)
+    return [c.r, c.g, c.b, c.a]
 
 
 def _find_local_face_vertex(poly_iter, global_vertex_idx):

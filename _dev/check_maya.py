@@ -561,6 +561,22 @@ def check_face_materials():
     print("face materials ok")
 
 
+def check_colors():
+    """COLOR_0 is the current colour set; an unpainted corner is white."""
+    cmds.file(new=True, force=True)
+    cube = cmds.polyCube(name="box", constructionHistory=False)[0]
+    cmds.polyColorSet(cube, create=True, colorSet="first")
+    cmds.polyColorPerVertex(cube + ".f[*]", rgb=(1, 0, 0), alpha=1)
+    cmds.polyColorSet(cube, create=True, colorSet="second")
+    cmds.polyColorSet(cube, currentColorSet=True, colorSet="second")
+    cmds.polyColorPerVertex(cube + ".vtx[0:3]", rgb=(0.2, 0.4, 0.6), alpha=1)
+    gltf = exported([cube], "colors.glb")
+    attrs = gltf.doc["meshes"][0]["primitives"][0]["attributes"]
+    found = {tuple(round(c, 3) for c in color) for color in gltf.read_accessor(attrs["COLOR_0"])}
+    assert found == {(0.2, 0.4, 0.6, 1.0), (1.0, 1.0, 1.0, 1.0)}, found
+    print("colors ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -572,6 +588,7 @@ def main():
     check_missing_texture()
     check_uv_sets()
     check_face_materials()
+    check_colors()
     print("SUCCESS")
 
 
