@@ -13,7 +13,7 @@ _glb_export.
 
 Mesh extraction is adapted from maya_anno_addon/_glb_writer.py but generalised
 (no Anno meter-only assumption): geometry is unwelded per-face-vertex, normals
-are per-vertex object-space, tangents are UV-derived vec4, TEXCOORD_0 has V
+are the object-space normals of each face corner, tangents are UV-derived vec4, TEXCOORD_0 has V
 flipped to glTF top-left, COLOR_0 emitted as float vec4 when a colour set
 exists.
 
@@ -517,9 +517,11 @@ class _SceneBuilder(object):
                                           p.y / self.unit_scale,
                                           p.z / self.unit_scale])
 
-                    # NORMAL
+                    # NORMAL of the face corner: keeps hard edges and set normals.
                     try:
-                        n = mfn.getVertexNormal(vg, True, om.MSpace.kObject)
+                        n = poly_iter.getNormal(
+                            _find_local_face_vertex(poly_iter, vg), om.MSpace.kObject
+                        )
                         if normal_mat is not None:
                             nv = om.MVector(n.x, n.y, n.z) * normal_mat
                             nv.normalize()

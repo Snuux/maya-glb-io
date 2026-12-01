@@ -577,6 +577,44 @@ def check_colors():
     print("colors ok")
 
 
+def corners(gltf, prim):
+    """(position, normal) of each triangle corner, triangle by triangle."""
+    attrs = prim["attributes"]
+    positions = gltf.read_accessor(attrs["POSITION"])
+    normals = gltf.read_accessor(attrs["NORMAL"])
+    indices = gltf.read_accessor(prim["indices"])
+    rows = [(positions[i], normals[i]) for i in indices]
+    return [rows[i:i + 3] for i in range(0, len(rows), 3)]
+
+
+def flat(triangle):
+    (a, _), (b, _), (c, _) = triangle
+    u = [b[i] - a[i] for i in range(3)]
+    v = [c[i] - a[i] for i in range(3)]
+    face = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    size = math.sqrt(sum(x * x for x in face))
+    return all(sum(n[i] * face[i] for i in range(3)) / size > 0.999 for _, n in triangle)
+
+
+def check_normals():
+    """Normals are the face corners' own: hard edges stay hard, set normals stay."""
+    cmds.file(new=True, force=True)
+    cube = cmds.polyCube(name="box", constructionHistory=False)[0]
+    gltf = exported([cube], "hard.glb")
+    triangles = corners(gltf, gltf.doc["meshes"][0]["primitives"][0])
+    assert len(triangles) == 12 and all(flat(t) for t in triangles), triangles
+
+    cmds.file(new=True, force=True)
+    plane = cmds.polyPlane(name="tilted", subdivisionsX=2, subdivisionsY=2,
+                           constructionHistory=False)[0]
+    cmds.polyNormalPerVertex(plane + ".vtx[*]", xyz=(0.6, 0.8, 0.0))
+    gltf = exported([plane], "set_normals.glb")
+    found = {tuple(round(x, 4) for x in n)
+             for t in corners(gltf, gltf.doc["meshes"][0]["primitives"][0]) for _, n in t}
+    assert found == {(0.6, 0.8, 0.0)}, found
+    print("normals ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -589,6 +627,7 @@ def main():
     check_uv_sets()
     check_face_materials()
     check_colors()
+    check_normals()
     print("SUCCESS")
 
 
