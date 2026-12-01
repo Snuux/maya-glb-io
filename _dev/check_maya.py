@@ -651,6 +651,25 @@ def check_shapes():
     print("shapes ok")
 
 
+def check_instances():
+    """Instances share one mesh, unless an instance has its own materials."""
+    cmds.file(new=True, force=True)
+    first = cmds.polyCube(name="first", constructionHistory=False)[0]
+    copies = [cmds.instance(first, name=name)[0] for name in ("second", "third")]
+    group = cmds.group(first, *copies, name="row")
+    doc = exported([group], "instances.glb").doc
+    with_mesh = [n["mesh"] for n in doc["nodes"] if "mesh" in n]
+    assert len(with_mesh) == 3 and len(doc["meshes"]) == 1, doc["nodes"]
+
+    third_shape = cmds.listRelatives("|row|third", shapes=True, fullPath=True)[0]
+    cmds.sets(third_shape, edit=True, forceElement=shading("red", (1, 0, 0)))
+    doc = exported([group], "instances_red.glb").doc
+    meshes = {n["name"]: n["mesh"] for n in doc["nodes"] if "mesh" in n}
+    assert meshes["first"] == meshes["second"] != meshes["third"], meshes
+    assert len(doc["meshes"]) == 2, doc["meshes"]
+    print("instances ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -665,6 +684,7 @@ def main():
     check_colors()
     check_normals()
     check_shapes()
+    check_instances()
     print("SUCCESS")
 
 

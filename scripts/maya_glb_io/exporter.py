@@ -235,6 +235,8 @@ class _SceneBuilder(object):
         # finalize_skins() once every joint subtree has been added to the node
         # list (joints referenced by a skin MUST exist as glTF nodes).
         self._skin_jobs = []            # list of dict (see _build_mesh)
+        # _instance_key -> (mesh index, node index of its first instance)
+        self._instanced_mesh = {}
 
     def meshes_have_geometry(self):
         return any(m.primitives for m in self.meshes)
@@ -281,12 +283,22 @@ class _SceneBuilder(object):
             )
 
         # Mesh shapes under this transform: all of them make one glTF mesh.
+        # Instances of shapes already written share that mesh.
         shapes = _mesh_shapes(transform)
-        if shapes:
+        key = None if self.apply_transforms else _instance_key(shapes)
+        if key in self._instanced_mesh:
+            node.mesh_index, first = self._instanced_mesh[key]
+            self._skin_jobs.extend([
+                dict(job, mesh_node_index=node_index)
+                for job in self._skin_jobs if job["mesh_node_index"] == first
+            ])
+        elif shapes:
             mesh_def = self._build_mesh(transform, shapes, node_index)
             if mesh_def.primitives:
                 node.mesh_index = len(self.meshes)
                 self.meshes.append(mesh_def)
+                if key:
+                    self._instanced_mesh[key] = (node.mesh_index, node_index)
 
         # Recurse into child transforms (skip shapes).
         children = cmds.listRelatives(transform, children=True, fullPath=True,
@@ -1318,6 +1330,21 @@ def _scene_name():
 def _mesh_shapes(transform):
     return cmds.listRelatives(transform, shapes=True, fullPath=True,
                               type="mesh", noIntermediate=True) or []
+
+
+def _instance_key(shapes):
+    """What makes two transforms' meshes the same: their shape nodes and how
+    each instance assigns shading groups to faces. None unless a shape is
+    instanced."""
+    dags = [_dag_path(shape) for shape in shapes]
+    if not any(dag.isInstanced() for dag in dags):
+        return None
+    key = []
+    for shape, dag in zip(shapes, dags):
+        faces = _get_face_to_sg_map(dag, om.MFnMesh(dag))
+        key.append((cmds.ls(shape, uuid=True)[0],
+                    tuple((sg, tuple(ids)) for sg, ids in sorted(faces.items()))))
+    return tuple(key)
 
 
 # ---------------------------------------------------------------------------
