@@ -101,6 +101,10 @@ def build_scene(gltf, source_path, options=None):
         "variant_names":      [str, ...],   # KHR_materials_variants, [] if none
       }
 
+    "primitives" has an entry per glTF primitive. The primitives of a mesh
+    share one shape; where their materials differ, an entry names the
+    primitive's faces ("shape.f[0:11]") instead of the shape.
+
     "node_to_maya" maps EVERY built glTF node index (plain transforms AND
     skin joints) to the live Maya node full path after the flatten/collapse and
     pivot passes. Used by the animation applier to resolve channel targets.
@@ -181,7 +185,7 @@ def build_scene(gltf, source_path, options=None):
     # Tracker for skinned shapes. Each entry is a dict:
     #   {"shape": shape_full_path, "skin_index": int,
     #    "joints": joints_accessor_list, "weights": weights_accessor_list}
-    # Populated by _build_primitive when the owning node has a skin AND we
+    # Populated by _build_shape when the owning node has a skin AND we
     # aren't in skip_skinning mode. Drained later by _build_skins().
     skin_jobs = []
     skip_skinning = bool(options.get("skip_skinning") or options.get("skipSkinning"))
@@ -205,7 +209,7 @@ def build_scene(gltf, source_path, options=None):
     node_to_maya = {}
 
     # Maps glTF mesh-node index -> list of blendShape node names built for that
-    # node's morphed primitives. Filled by _build_primitive when a primitive has
+    # node's morphed primitives. Filled by _build_shape when a primitive has
     # morph targets. Threaded into the animation applier so a `weights` channel
     # can resolve the right blendShape(s). Empty for non-morph imports -> the
     # whole morph path is a no-op and existing behaviour is unchanged.
@@ -213,7 +217,7 @@ def build_scene(gltf, source_path, options=None):
 
     # KHR_materials_variants: the document's variant names (empty list when the
     # extension is absent -> all variant code below is a no-op, so non-variant
-    # glTFs are entirely unaffected). Threaded down to _build_primitive, which
+    # glTFs are entirely unaffected). Threaded down to _build_shape, which
     # stamps a per-shape variant->shading-group map so the switcher command can
     # reassign shading groups later. Skipped entirely if materials weren't built.
     variant_names = gltf.variant_names() if materials else []
@@ -996,12 +1000,18 @@ def _build_mesh(gltf, mesh_index, materials, name_prefix, parent,
     default_weights = node_weights or mesh_weights
     target_names = gltf.mesh_target_names(mesh)
 
+    # All primitives of a mesh become one shape with a material per face. The
+    # variant switcher assigns whole shapes, so a mesh with material variants
+    # keeps a shape per primitive.
     primitives = mesh.get("primitives", [])
-    multi = len(primitives) > 1
-    for i, prim in enumerate(primitives):
-        prim_name = mesh_name + ("_p%d" % i if multi else "")
-        _build_primitive(
-            gltf, prim, prim_name, materials, parent,
+    if variant_names and any(gltf.primitive_variant_mappings(p) for p in primitives):
+        groups = [[prim] for prim in primitives]
+    else:
+        groups = [primitives]
+    for i, group in enumerate(groups):
+        shape_name = mesh_name + ("_p%d" % i if len(groups) > 1 else "")
+        _build_shape(
+            gltf, group, shape_name, materials, parent,
             coord_convert, prim_metadata,
             skin_index=skin_index, skin_jobs=skin_jobs,
             variant_names=variant_names,
@@ -1010,11 +1020,11 @@ def _build_mesh(gltf, mesh_index, materials, name_prefix, parent,
         )
 
 
-def _build_primitive(gltf, prim, name, materials, parent,
-                     coord_convert, prim_metadata,
-                     skin_index=None, skin_jobs=None, variant_names=None,
-                     node_index=None, default_weights=None, target_names=None,
-                     node_to_blendshape=None):
+def _read_primitive(gltf, prim, name, skinned):
+    """The vertex data of one triangle primitive, or None when it is skipped:
+    {"positions", "indices", "uvs", "skin": [(joints, weights) per set],
+     "targets": [POSITION deltas per morph target], "material"}.
+    The skin is read only when skinned."""
     attrs = prim.get("attributes", {})
 
     mode = prim.get("mode", 4)  # 4 = TRIANGLES
@@ -1022,7 +1032,7 @@ def _build_primitive(gltf, prim, name, materials, parent,
         om.MGlobal.displayWarning(
             "[glb_io] primitive '%s' uses non-triangle mode %d; v0.1 skips it" % (name, mode)
         )
-        return
+        return None
 
     # KHR_draco_mesh_compression: the real vertex data lives in a Draco
     # bitstream, NOT the plain accessors (those are fallback bounds/counts). When
@@ -1077,83 +1087,165 @@ def _build_primitive(gltf, prim, name, materials, parent,
         else:
             indices = list(range(len(positions)))
 
-    num_tris = len(indices) // 3
+    # UVs (channel 0). For Draco primitives the UVs come from the decoded
+    # stream (draco_uvs); otherwise from the TEXCOORD_0 accessor.
+    if draco_uvs is not None:
+        uvs = draco_uvs
+    elif "TEXCOORD_0" in attrs:
+        uvs = gltf.read_accessor(attrs["TEXCOORD_0"])
+    else:
+        uvs = None
+
+    # JOINTS_0/WEIGHTS_0 are required for skinned prims; _1 are optional
+    # (8-influence rigs). glTF technically allows _2, _3 etc but they're
+    # vanishingly rare; we read up to _3 to be safe.
+    skin = []
+    for set_n in range(4 if skinned else 0):
+        jname = "JOINTS_%d" % set_n
+        wname = "WEIGHTS_%d" % set_n
+        if jname not in attrs or wname not in attrs:
+            break
+        try:
+            if decoded is not None:
+                # The accessors of a Draco primitive hold no data: weights
+                # come from the stream, in its vertex order like POSITION.
+                if not decoded.get(jname) or not decoded.get(wname):
+                    om.MGlobal.displayWarning(
+                        "[glb_io] '%s': the Draco stream carries no %s/%s; "
+                        "the mesh is imported without skinning"
+                        % (name, jname, wname)
+                    )
+                    break
+                skin.append((decoded[jname], decoded[wname]))
+            else:
+                skin.append((gltf.read_accessor(attrs[jname]),
+                             gltf.read_accessor(attrs[wname])))
+        except Exception as e:
+            om.MGlobal.displayWarning(
+                "[glb_io] failed to decode %s/%s on '%s': %s"
+                % (jname, wname, name, e)
+            )
+            break
+
+    return {
+        "positions": positions,
+        "indices": indices,
+        "uvs": uvs,
+        "skin": skin,
+        "targets": [t.get("POSITION") for t in gltf.primitive_morph_targets(prim)],
+        "material": prim.get("material"),
+    }
+
+
+def _build_shape(gltf, prims, name, materials, parent,
+                 coord_convert, prim_metadata,
+                 skin_index=None, skin_jobs=None, variant_names=None,
+                 node_index=None, default_weights=None, target_names=None,
+                 node_to_blendshape=None):
+    """Build one mesh shape under `parent` from the primitives `prims`: their
+    vertices one after another, each primitive's material on its faces."""
+    skinned = skin_index is not None and skin_jobs is not None
+    parts = [_read_primitive(gltf, prim, name, skinned) for prim in prims]
+    parts = [part for part in parts if part]
+    if not parts:
+        return
+
+    positions = []
+    corners = []      # vertex index per face corner, three per triangle
+    corner_uvs = []   # (u, v) per face corner, None where the primitive has none
+    for part in parts:
+        offset = len(positions)
+        positions.extend(part["positions"])
+        part["first_face"] = len(corners) // 3
+        uvs = part["uvs"]
+        for idx in part["indices"]:
+            corners.append(idx + offset)
+            corner_uvs.append(uvs[idx] if uvs else None)
+        part["last_face"] = len(corners) // 3 - 1
+    num_tris = len(corners) // 3
 
     points = om.MPointArray()
     for p in positions:
         x, y, z = coord_convert((p[0], p[1], p[2]))
         points.append(om.MPoint(x, y, z))
 
-    poly_counts = om.MIntArray()
-    for _ in range(num_tris):
-        poly_counts.append(3)
-
-    poly_connects = om.MIntArray()
-    for idx in indices:
-        poly_connects.append(idx)
+    poly_counts = om.MIntArray(num_tris, 3)
+    poly_connects = om.MIntArray(corners)
 
     transform_obj = _node_to_mobject(parent)
     mfn = om.MFnMesh()
     mfn.create(points, poly_counts, poly_connects, parent=transform_obj)
 
-    # UVs (channel 0). For Draco primitives the UVs come from the decoded
-    # stream (draco_uvs); otherwise from the TEXCOORD_0 accessor. Both feed the
-    # identical assign path below (per-vertex UVs indexed like positions, with
-    # glTF's top-origin V flipped to Maya's bottom-origin).
-    if draco_uvs is not None or "TEXCOORD_0" in attrs:
-        if draco_uvs is not None:
-            uvs = draco_uvs
-        else:
-            uvs = gltf.read_accessor(attrs["TEXCOORD_0"])
-        if uvs:
-            u_array = om.MFloatArray()
-            v_array = om.MFloatArray()
-            for uv in uvs:
-                u_array.append(uv[0])
-                v_array.append(1.0 - uv[1])  # glTF V origin is top, Maya is bottom
-
+    # UVs are per face corner; corners of one vertex with the same UV share it.
+    # glTF's V origin is the top, Maya's the bottom.
+    if any(uv is not None for uv in corner_uvs):
+        uv_index = {}
+        uv_ids = om.MIntArray()
+        uv_counts = om.MIntArray()
+        for face in range(num_tris):
+            if corner_uvs[face * 3] is None:
+                uv_counts.append(0)
+                continue
+            uv_counts.append(3)
+            for corner in range(face * 3, face * 3 + 3):
+                key = (corners[corner], corner_uvs[corner])
+                uv_ids.append(uv_index.setdefault(key, len(uv_index)))
+        u_array = om.MFloatArray(len(uv_index), 0.0)
+        v_array = om.MFloatArray(len(uv_index), 0.0)
+        for (_vertex, uv), uv_id in uv_index.items():
+            u_array[uv_id] = uv[0]
+            v_array[uv_id] = 1.0 - uv[1]
+        try:
             mfn.setUVs(u_array, v_array)
-            uv_counts = om.MIntArray()
-            for _ in range(num_tris):
-                uv_counts.append(3)
-            uv_ids = om.MIntArray()
-            for idx in indices:
-                uv_ids.append(idx)
-            try:
-                mfn.assignUVs(uv_counts, uv_ids)
-            except RuntimeError as e:
-                om.MGlobal.displayWarning("[glb_io] UV assign failed for '%s': %s" % (name, e))
+            mfn.assignUVs(uv_counts, uv_ids)
+        except RuntimeError as e:
+            om.MGlobal.displayWarning("[glb_io] UV assign failed for '%s': %s" % (name, e))
 
-    # Material assignment (skipped if materials list is empty)
-    mat_idx = prim.get("material")
+    # Material assignment (skipped if materials list is empty): the whole
+    # shape when every primitive has the same material, else per face range.
     shape_path = mfn.fullPathName()
-    if materials and mat_idx is not None and mat_idx < len(materials):
-        entry = materials[mat_idx]
-        if entry and entry[1]:
-            cmds.sets(shape_path, edit=True, forceElement=entry[1])
+    one_material = len(set(part["material"] for part in parts)) == 1
+    for part in parts:
+        mat_idx = part["material"]
+        target = shape_path
+        if not one_material:
+            target = "%s.f[%d:%d]" % (shape_path, part["first_face"], part["last_face"])
+        if materials and mat_idx is not None and mat_idx < len(materials):
+            entry = materials[mat_idx]
+            if entry and entry[1]:
+                cmds.sets(target, edit=True, forceElement=entry[1])
+        # Always record the metadata regardless of material assignment
+        prim_metadata.append((target, mat_idx))
 
     # KHR_materials_variants: stamp a per-shape variant -> shading-group map so
     # the switcher can reassign this shape later, and apply the default variant
     # if the primitive has no base material to fall back on. Entirely gated on
     # the extension being present (variant_names empty -> nothing happens), so
-    # non-variant glTFs are unaffected. See _stamp_variant_map.
-    if variant_names and materials and gltf.primitive_variant_mappings(prim):
+    # non-variant glTFs are unaffected. A mesh with variants has one primitive
+    # per shape (see _build_mesh). See _stamp_variant_map.
+    if variant_names and materials and gltf.primitive_variant_mappings(prims[0]):
         _stamp_variant_map(
-            gltf, prim, shape_path, materials, variant_names, mat_idx,
+            gltf, prims[0], shape_path, materials, variant_names, parts[0]["material"],
         )
 
-    # Always record the metadata regardless of material assignment
-    prim_metadata.append((shape_path, mat_idx))
-
-    # Morph targets (blendShape). Entirely gated on the primitive declaring
+    # Morph targets (blendShape). Entirely gated on a primitive declaring
     # `targets`; non-morph primitives skip all of this and behave exactly as
     # before. Built BEFORE the skin job is queued so the blendShape lands
     # frontOfChain (morph deforms the base geometry, then the skinCluster
-    # deforms the morphed result — the usual rig order).
-    if gltf.primitive_target_count(prim) > 0:
+    # deforms the morphed result — the usual rig order). A primitive without a
+    # delta for a target does not move under it.
+    target_count = max(len(part["targets"]) for part in parts)
+    if target_count:
+        targets = []
+        for ti in range(target_count):
+            deltas = []
+            for part in parts:
+                own = part["targets"][ti] if ti < len(part["targets"]) else None
+                deltas.extend(own or [(0.0, 0.0, 0.0)] * len(part["positions"]))
+            targets.append(deltas)
         try:
             _build_morph_targets(
-                gltf, prim, name, parent, shape_path, points,
+                targets, name, shape_path, points,
                 poly_counts, poly_connects, coord_convert,
                 node_index, default_weights, target_names, node_to_blendshape,
             )
@@ -1162,61 +1254,41 @@ def _build_primitive(gltf, prim, name, materials, parent,
                 "[glb_io] morph-target build failed for '%s': %s" % (name, e)
             )
 
-    # Queue a skin job if this primitive is part of a skinned mesh instance.
+    # Queue a skin job if this shape is part of a skinned mesh instance.
     # We can't build the skinCluster yet — joints don't exist, and shape DAG
     # paths may still change during the flatten pass. _build_skins() drains
-    # this queue after flatten/centering.
-    if skin_index is not None and skin_jobs is not None:
-        joint_indices = []
-        weight_values = []
-        # JOINTS_0/WEIGHTS_0 are required for skinned prims; _1 are optional
-        # (8-influence rigs). glTF technically allows _2, _3 etc but they're
-        # vanishingly rare; we read up to _3 to be safe.
-        for set_n in range(4):
-            jname = "JOINTS_%d" % set_n
-            wname = "WEIGHTS_%d" % set_n
-            if jname not in attrs or wname not in attrs:
-                break
-            try:
-                if decoded is not None:
-                    # The accessors of a Draco primitive hold no data: weights
-                    # come from the stream, in its vertex order like POSITION.
-                    if not decoded.get(jname) or not decoded.get(wname):
-                        om.MGlobal.displayWarning(
-                            "[glb_io] '%s': the Draco stream carries no %s/%s; "
-                            "the mesh is imported without skinning"
-                            % (name, jname, wname)
-                        )
-                        break
-                    joint_indices.append(decoded[jname])
-                    weight_values.append(decoded[wname])
+    # this queue after flatten/centering. A primitive without a weight set
+    # gets zero weights in it.
+    set_count = max(len(part["skin"]) for part in parts)
+    if skinned and set_count:
+        joint_indices = [[] for _ in range(set_count)]
+        weight_values = [[] for _ in range(set_count)]
+        for part in parts:
+            empty = [(0, 0, 0, 0)] * len(part["positions"])
+            for set_n in range(set_count):
+                if set_n < len(part["skin"]):
+                    joints, weights = part["skin"][set_n]
                 else:
-                    joint_indices.append(gltf.read_accessor(attrs[jname]))
-                    weight_values.append(gltf.read_accessor(attrs[wname]))
-            except Exception as e:
-                om.MGlobal.displayWarning(
-                    "[glb_io] failed to decode %s/%s on '%s': %s"
-                    % (jname, wname, name, e)
-                )
-                break
-        if joint_indices:
-            skin_jobs.append({
-                "shape": shape_path,
-                "skin_index": skin_index,
-                "joints_sets": joint_indices,    # list of [(j0,j1,j2,j3), ...]
-                "weights_sets": weight_values,   # list of [(w0,w1,w2,w3), ...]
-                "vertex_count": len(positions),
-            })
+                    joints, weights = empty, empty
+                joint_indices[set_n].extend(joints)
+                weight_values[set_n].extend(weights)
+        skin_jobs.append({
+            "shape": shape_path,
+            "skin_index": skin_index,
+            "joints_sets": joint_indices,    # list of [(j0,j1,j2,j3), ...]
+            "weights_sets": weight_values,   # list of [(w0,w1,w2,w3), ...]
+            "vertex_count": len(positions),
+        })
 
 
 # ---------------------------------------------------------------------------
 # Morph targets (blendShapes)
 # ---------------------------------------------------------------------------
 
-def _build_morph_targets(gltf, prim, name, parent, shape_path, base_points,
+def _build_morph_targets(targets, name, shape_path, base_points,
                          poly_counts, poly_connects, coord_convert, node_index,
                          default_weights, target_names, node_to_blendshape):
-    """Build a Maya blendShape from a primitive's glTF morph targets.
+    """Build a Maya blendShape from a shape's glTF morph targets.
 
     glTF morph targets store per-vertex POSITION deltas (added to the base
     positions). We materialise each target as a temporary standalone mesh
@@ -1237,6 +1309,7 @@ def _build_morph_targets(gltf, prim, name, parent, shape_path, base_points,
     before any later skinCluster — the conventional rig deformer order.
 
     Args:
+      targets      : per target, the POSITION delta of every base vertex.
       base_points  : the base mesh's om.MPointArray (already coord-converted),
                      the reference for base + delta target points.
       poly_counts  : om.MIntArray of per-face vertex counts (the base topology).
@@ -1252,7 +1325,6 @@ def _build_morph_targets(gltf, prim, name, parent, shape_path, base_points,
     Maya's blendShape interpolates normals from the deformed geometry, so the
     POSITION delta drives the visible morph. (Documented limitation.)
     """
-    targets = gltf.primitive_morph_targets(prim)
     if not targets:
         return
 
@@ -1272,8 +1344,7 @@ def _build_morph_targets(gltf, prim, name, parent, shape_path, base_points,
     alias_names = []        # the desired weight alias per target, in order
     gltf_names = []         # the glTF name per target ("" when it has none)
 
-    for ti, target in enumerate(targets):
-        deltas = target.get("POSITION")
+    for ti, deltas in enumerate(targets):
         # Desired weight alias for this target.
         if ti < len(target_names) and target_names[ti]:
             alias = MC.sanitize(str(target_names[ti]))
@@ -1437,7 +1508,7 @@ def _stamp_variant_map(gltf, prim, shape_path, materials, variant_names, base_ma
     string attribute named `glbVariantMap` on the SHAPE. A shape attribute
     survives scene save/reload, so the switcher (commands.set_active_material_
     variant) keeps working in a later session. The default look already assigned
-    in _build_primitive (the base material, or variant 0 when there's no base)
+    in _build_shape (the base material, or variant 0 when there's no base)
     is left untouched here.
     """
     def sg_for_material(idx):
@@ -1466,7 +1537,7 @@ def _stamp_variant_map(gltf, prim, shape_path, materials, variant_names, base_ma
         return
 
     # If the primitive had NO base material, nothing was assigned in
-    # _build_primitive — give the shape a sensible default look now using the
+    # _build_shape — give the shape a sensible default look now using the
     # first variant that actually maps a material (variant 0's SG, by order).
     if base_sg is None and any_mapped:
         for vname in variant_names:

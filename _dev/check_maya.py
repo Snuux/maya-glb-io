@@ -1,5 +1,6 @@
 """Checks that need Maya: names kept across import and export, CUBICSPLINE
-import, skinned Draco import, key reduction on export.
+import, skinned Draco import, key reduction on export, the mesh shapes an
+import makes.
 
 Run with mayapy from the repository folder:
     mayapy _dev/check_maya.py
@@ -725,7 +726,46 @@ def check_weld():
     print("weld ok")
 
 
+def mesh_shapes():
+    return cmds.ls(type="mesh", long=True, noIntermediate=True)
+
+
+def faces_by_material(shape):
+    found = {}
+    for group in set(cmds.listConnections(shape, type="shadingEngine") or []):
+        members = cmds.ls(cmds.sets(group, query=True), flatten=True)
+        found[group] = sorted(int(m.split("[")[-1][:-1]) for m in members if ".f[" in m)
+    return found
+
+
+def check_one_shape():
+    """The primitives of a mesh make one shape with a material per face."""
+    cmds.file(new=True, force=True)
+    buffer = Buffer()
+    prims = []
+    for side in range(2):
+        prim = triangle(buffer)
+        prim["material"] = side
+        prims.append(prim)
+    doc = buffer.finish({
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "two", "mesh": 0}],
+        "meshes": [{"primitives": prims}],
+        "materials": [{"name": "red", "pbrMetallicRoughness": {}},
+                      {"name": "blue", "pbrMetallicRoughness": {}}],
+    })
+    importer.import_file(write("one_shape.gltf", doc), dict(IMPORT_OPTIONS))
+    shapes = mesh_shapes()
+    assert len(shapes) == 1, shapes
+    assert cmds.polyEvaluate(shapes[0], face=True) == 2
+    assert sorted(faces_by_material(shapes[0]).values()) == [[0], [1]], \
+        faces_by_material(shapes[0])
+    print("one shape ok")
+
+
 def main():
+    check_one_shape()
     check_names()
     check_target_names()
     check_cubic()

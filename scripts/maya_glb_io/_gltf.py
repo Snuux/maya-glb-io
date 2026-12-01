@@ -358,7 +358,7 @@ class Gltf(object):
         `normalized` accessor are scaled to 0..1 here.
 
         Raises _draco.DracoError if DracoPy isn't available or the buffer fails
-        to decode; the caller (_build._build_primitive) catches that, warns, and
+        to decode; the caller (_build._read_primitive) catches that, warns, and
         skips the primitive rather than aborting the whole import.
 
         _draco is imported lazily HERE so this module stays importable without
