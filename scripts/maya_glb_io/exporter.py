@@ -361,7 +361,7 @@ class _SceneBuilder(object):
         shape_full = dag.fullPathName()
         num_polys = mfn.numPolygons
 
-        face_to_sg = _get_face_to_sg_map(transform, shape_full, num_polys)
+        face_to_sg = _get_face_to_sg_map(dag, mfn)
         if not face_to_sg:
             face_to_sg = {None: list(range(num_polys))}
 
@@ -1296,70 +1296,17 @@ def _first_mesh_shape(transform):
 # ShadingGroup / shader resolution (adapted from _glb_writer.py)
 # ---------------------------------------------------------------------------
 
-def _get_face_to_sg_map(mesh_transform, shape_full_path, num_polygons):
-    if num_polygons <= 0:
+def _get_face_to_sg_map(dag, mfn):
+    """{shadingGroup: [face ids]} for this instance of the mesh, as Maya
+    assigns them. Faces with no shading group go to the first one; {} when the
+    mesh has none."""
+    shaders, assignment = mfn.getConnectedShaders(dag.instanceNumber())
+    names = [om.MFnDependencyNode(shader).name() for shader in shaders]
+    if not names:
         return {}
-
-    sgs = cmds.listConnections(shape_full_path, type="shadingEngine") or []
-    seen = set()
-    unique_sgs = []
-    for sg in sgs:
-        if sg not in seen:
-            seen.add(sg)
-            unique_sgs.append(sg)
-    if not unique_sgs:
-        return {}
-
-    face_to_sg = {}
-    short_shape = shape_full_path.split("|")[-1]
-
-    for sg in unique_sgs:
-        members = cmds.sets(sg, query=True) or []
-        for member in members:
-            base = member.split(".")[0]
-            base_short = base.split("|")[-1]
-            if base_short != short_shape and base != shape_full_path:
-                continue
-
-            if "." not in member:
-                for fi in range(num_polygons):
-                    face_to_sg.setdefault(fi, sg)
-            else:
-                comp = member.split(".", 1)[1]
-                if not comp.startswith("f["):
-                    continue
-                inner = comp[2:-1] if comp.endswith("]") else comp[2:]
-                if ":" in inner:
-                    try:
-                        lo, hi = inner.split(":", 1)
-                        lo_i, hi_i = int(lo), int(hi)
-                    except ValueError:
-                        continue
-                    for fi in range(lo_i, hi_i + 1):
-                        if 0 <= fi < num_polygons:
-                            face_to_sg[fi] = sg
-                else:
-                    try:
-                        fi = int(inner)
-                    except ValueError:
-                        continue
-                    if 0 <= fi < num_polygons:
-                        face_to_sg[fi] = sg
-
-    if not face_to_sg:
-        return {}
-
-    orphans = [fi for fi in range(num_polygons) if fi not in face_to_sg]
-    if orphans:
-        fallback = unique_sgs[0]
-        for fi in orphans:
-            face_to_sg[fi] = fallback
-
     result = {}
-    for fi, sg in face_to_sg.items():
-        result.setdefault(sg, []).append(fi)
-    for sg in result:
-        result[sg].sort()
+    for face, slot in enumerate(assignment):
+        result.setdefault(names[slot] if slot >= 0 else names[0], []).append(face)
     return result
 
 

@@ -528,6 +528,39 @@ def check_uv_sets():
     print("uv sets ok")
 
 
+def shading(name, color):
+    shader = cmds.shadingNode("lambert", asShader=True, name=name)
+    cmds.setAttr(shader + ".color", *color, type="double3")
+    group = cmds.sets(renderable=True, noSurfaceShader=True, empty=True, name=name + "SG")
+    cmds.connectAttr(shader + ".outColor", group + ".surfaceShader")
+    return group
+
+
+def exported(nodes, name):
+    out = os.path.join(OUT, name)
+    exporter.export_nodes(nodes, out, {"format": "glb", "exportAnimation": False})
+    return read(out)
+
+
+def check_face_materials():
+    cmds.file(new=True, force=True)
+    cube = cmds.polyCube(name="box", constructionHistory=False)[0]
+    cmds.sets(cube + ".f[0:2]", edit=True, forceElement=shading("red", (1, 0, 0)))
+    cmds.sets(cube + ".f[3:5]", edit=True, forceElement=shading("blue", (0, 0, 1)))
+    doc = exported([cube], "face_materials.glb").doc
+    prims = doc["meshes"][0]["primitives"]
+    assert sorted(p["material"] for p in prims) == [0, 1], prims
+    assert sorted(m["name"] for m in doc["materials"]) == ["blue", "red"], doc["materials"]
+
+    cmds.file(new=True, force=True)
+    bare = cmds.polyCube(name="bare", constructionHistory=False)[0]
+    cmds.sets(cmds.listRelatives(bare, shapes=True), edit=True, remove="initialShadingGroup")
+    doc = exported([bare], "no_material.glb").doc
+    prims = doc["meshes"][0]["primitives"]
+    assert len(prims) == 1 and "material" not in prims[0] and not doc.get("materials"), doc
+    print("face materials ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -538,6 +571,7 @@ def main():
     check_reduce_keys()
     check_missing_texture()
     check_uv_sets()
+    check_face_materials()
     print("SUCCESS")
 
 
