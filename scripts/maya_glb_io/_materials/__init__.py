@@ -17,7 +17,7 @@ from typing import List, Optional, Tuple
 
 import maya.api.OpenMaya as om
 
-from maya_glb_io import _compat
+from maya_glb_io import _colour, _compat
 from maya_glb_io._gltf import Gltf
 
 
@@ -81,7 +81,9 @@ def build_materials(gltf, image_paths, name_prefix, target=None):
     results = []
     for i, mat in enumerate(materials):
         try:
-            shader_sg = mod.build_material(gltf, mat, i, image_paths, name_prefix)
+            shader_sg = mod.build_material(
+                gltf, _colour.material_from_gltf(mat), i, image_paths, name_prefix
+            )
         except Exception as exc:
             om.MGlobal.displayError(
                 "[glb_io] material #{0} ({1!r}) build failed: {2}".format(

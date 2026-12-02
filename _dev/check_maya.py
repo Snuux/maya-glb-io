@@ -581,6 +581,51 @@ def check_colors():
     print("colors ok")
 
 
+def check_material_colours():
+    """A lambert that looks #c82828 leaves as the linear Rec.709 value of that
+    colour and comes back as the stored one; with the rendering space already
+    Rec.709 the stored value is written as it is."""
+    def encode(v):
+        return 12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+    def decode(v):
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+    def box_with(color, space):
+        cmds.file(new=True, force=True)
+        cmds.colorManagementPrefs(edit=True, cmEnabled=True)
+        cmds.colorManagementPrefs(edit=True, renderingSpaceName=space)
+        cube = cmds.polyCube(name="box", constructionHistory=False)[0]
+        group = shading("paint", color)
+        cmds.sets(cube, edit=True, forceElement=group)
+        cmds.setAttr("paint.incandescence", *color, type="double3")
+        return cube
+
+    def factors(cube, name):
+        mat = exported([cube], name).doc["materials"][0]
+        return mat["pbrMetallicRoughness"]["baseColorFactor"], mat["emissiveFactor"]
+
+    screen = [0xC8 / 255, 0x28 / 255, 0x28 / 255]
+    acescg = [sum(r * decode(c) for r, c in zip(row, screen)) for row in (
+        (0.6130974024, 0.3395231462, 0.0473794514),
+        (0.0701937225, 0.9163538791, 0.0134523985),
+        (0.0206155929, 0.1095697729, 0.8698146342))]
+    base, emissive = factors(box_with(acescg, "ACEScg"), "paint_aces.glb")
+    assert all(abs(encode(v) - c) <= 1 / 255 for v, c in zip(base, screen)), base
+    assert all(abs(encode(v) - c) <= 1 / 255 for v, c in zip(emissive, screen)), emissive
+
+    cmds.file(new=True, force=True)
+    cmds.colorManagementPrefs(edit=True, renderingSpaceName="ACEScg")
+    importer.import_file(os.path.join(OUT, "paint_aces.glb"), dict(IMPORT_OPTIONS))
+    shader = cmds.ls("*paint*", type="phong")[0]
+    got = cmds.getAttr(shader + ".color")[0]
+    assert all(close(a, b) for a, b in zip(got, acescg)), (got, acescg)
+
+    base, emissive = factors(box_with(acescg, "scene-linear Rec.709-sRGB"), "paint_709.glb")
+    assert all(close(a, b, 1e-5) for a, b in zip(base, acescg)), base
+    print("material colours ok")
+
+
 def corners(gltf, prim):
     """(position, normal) of each triangle corner, triangle by triangle."""
     attrs = prim["attributes"]
@@ -1128,6 +1173,7 @@ def main():
     check_uv_sets()
     check_face_materials()
     check_colors()
+    check_material_colours()
     check_normals()
     check_shapes()
     check_instances()

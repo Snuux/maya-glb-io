@@ -39,6 +39,7 @@ from typing import Any, Dict, Optional
 
 from maya import cmds
 
+from maya_glb_io import _colour
 from maya_glb_io import _glb_export as GX
 
 
@@ -81,6 +82,10 @@ def shader_to_material_def(shader, name, image_cache, options=None):
     except Exception as exc:  # never let one bad shader abort the export
         _warn("failed reading shader '%s' (%s): %s — using defaults"
               % (shader, node_type, exc))
+
+    # Every shader reader has filled the factors by now; this is the one place they leave in Rec.709.
+    mdef.base_color_factor[:3] = _colour.to_gltf(mdef.base_color_factor)
+    mdef.emissive_factor = _colour.to_gltf(mdef.emissive_factor)
 
     mdef.double_sided = bool(options.get("doubleSided", mdef.double_sided))
     return mdef
