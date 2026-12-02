@@ -15,8 +15,7 @@ Mesh extraction is adapted from maya_anno_addon/_glb_writer.py but generalised
 (no Anno meter-only assumption): geometry is unwelded per-face-vertex, normals
 are the object-space normals of each face corner, no tangents (engines
 compute them from normals and UVs), TEXCOORD_0 has V
-flipped to glTF top-left, COLOR_0 emitted as float vec4 when a colour set
-exists.
+flipped to glTF top-left, COLOR_0 is the current colour set when one exists.
 
 Options (see _prefs.EXPORT_DEFAULTS):
     format        "glb" | "gltf"

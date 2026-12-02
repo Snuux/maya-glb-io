@@ -26,7 +26,8 @@ Conventions mirrored from _gltf.py / _glb_writer.py:
   TANGENT is VEC4 (xyz = direction, w = handedness sign).
   TEXCOORD_0 is stored with V already flipped to glTF's top-left origin by the
   caller (matching how the importer does `v = 1 - V`).
-  COLOR_0 is emitted as float VEC4 (keeps it simple — no normalized-ubyte path).
+  COLOR_0 is emitted as normalized UNSIGNED_SHORT VEC4, clamped to 0..1, as
+  Blender writes it (8 bytes a vertex instead of 16).
 """
 from __future__ import annotations
 
@@ -398,10 +399,11 @@ class _BufferPacker(object):
         })
         return acc_index
 
-    def add_ushort_vec4_accessor(self, flat_values, target=TARGET_ARRAY_BUFFER):
+    def add_ushort_vec4_accessor(self, flat_values, target=TARGET_ARRAY_BUFFER,
+                                 normalized=False):
         """Pack a list of ints as an UNSIGNED_SHORT VEC4 accessor (used for
-        JOINTS_0). `flat_values` is [j0,j1,j2,j3, j0,j1,j2,j3, ...]. Returns the
-        new accessor index."""
+        JOINTS_0, and normalized for COLOR_0). `flat_values` is
+        [j0,j1,j2,j3, j0,j1,j2,j3, ...]. Returns the new accessor index."""
         count = len(flat_values) // 4
         ints = [int(v) & 0xFFFF for v in flat_values]
         raw = struct.pack("<" + "H" * len(ints), *ints)
@@ -422,6 +424,8 @@ class _BufferPacker(object):
             "count": count,
             "type": "VEC4",
         })
+        if normalized:
+            self.accessors[acc_index]["normalized"] = True
         return acc_index
 
     def add_image_bufferview(self, raw):
@@ -769,8 +773,9 @@ def _primitive_to_json(prim, packer):
             texcoords, "VEC2", TARGET_ARRAY_BUFFER
         )
     if prim.colors:
-        attributes["COLOR_0"] = packer.add_float_accessor(
-            prim.colors, "VEC4", TARGET_ARRAY_BUFFER
+        attributes["COLOR_0"] = packer.add_ushort_vec4_accessor(
+            [round(min(max(c, 0.0), 1.0) * 65535) for c in prim.colors],
+            normalized=True,
         )
 
     # Skinning attributes: JOINTS_0 (UNSIGNED_SHORT VEC4) + WEIGHTS_0 (FLOAT

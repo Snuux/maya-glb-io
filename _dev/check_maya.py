@@ -574,6 +574,8 @@ def check_colors():
     attrs = gltf.doc["meshes"][0]["primitives"][0]["attributes"]
     found = {tuple(round(c, 3) for c in color) for color in gltf.read_accessor(attrs["COLOR_0"])}
     assert found == {(0.2, 0.4, 0.6, 1.0), (1.0, 1.0, 1.0, 1.0)}, found
+    accessor = gltf.doc["accessors"][attrs["COLOR_0"]]
+    assert accessor["componentType"] == USHORT and accessor["normalized"], accessor
     print("colors ok")
 
 
