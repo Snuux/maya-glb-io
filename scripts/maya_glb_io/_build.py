@@ -1026,7 +1026,8 @@ def _build_mesh(gltf, mesh_index, materials, name_prefix, parent,
 
 def _read_primitive(gltf, prim, name, skinned):
     """The vertex data of one triangle primitive, or None when it is skipped:
-    {"positions", "indices", "uvs", "normals", "skin": [(joints, weights) per set],
+    {"positions", "indices", "uvs", "normals", "colors",
+     "skin": [(joints, weights) per set],
      "targets": [POSITION deltas per morph target], "material"}.
     The skin is read only when skinned."""
     attrs = prim.get("attributes", {})
@@ -1105,6 +1106,12 @@ def _read_primitive(gltf, prim, name, skinned):
         normals = gltf.read_accessor(attrs["NORMAL"])
     else:
         normals = None
+    if decoded is not None:
+        colors = decoded.get("COLOR_0")
+    elif "COLOR_0" in attrs:
+        colors = gltf.read_accessor(attrs["COLOR_0"])
+    else:
+        colors = None
 
     # JOINTS_0/WEIGHTS_0 are required for skinned prims; _1 are optional
     # (8-influence rigs). glTF technically allows _2, _3 etc but they're
@@ -1142,6 +1149,7 @@ def _read_primitive(gltf, prim, name, skinned):
         "indices": indices,
         "uvs": uvs,
         "normals": normals,
+        "colors": colors,
         "skin": skin,
         "targets": [t.get("POSITION") for t in gltf.primitive_morph_targets(prim)],
         "material": prim.get("material"),
@@ -1203,11 +1211,13 @@ def _build_shape(gltf, prims, name, materials, parent,
     corner_files = []  # file vertex per face corner
     corner_uvs = []    # (u, v) per face corner, None where the primitive has none
     corner_normals = []  # the file's normal per face corner, or None
+    corner_colors = []   # the file's colour per face corner, or None
     for part in parts:
         offset = part["offset"]
         indices = part["indices"]
         uvs = part["uvs"]
         normals = part["normals"]
+        colors = part["colors"]
         part["first_face"] = len(corners) // 3
         for start in range(0, len(indices) - 2, 3):
             triangle = indices[start:start + 3]
@@ -1220,6 +1230,7 @@ def _build_shape(gltf, prims, name, materials, parent,
             corner_files += [idx + offset for idx in triangle]
             corner_uvs += [uvs[idx] if uvs else None for idx in triangle]
             corner_normals += [normals[idx] if normals else None for idx in triangle]
+            corner_colors += [colors[idx] if colors else None for idx in triangle]
         part["last_face"] = len(corners) // 3 - 1
     num_tris = len(corners) // 3
     if not num_tris:
@@ -1274,6 +1285,17 @@ def _build_shape(gltf, prims, name, materials, parent,
 
     if any(normal is not None for normal in corner_normals):
         _apply_normals(mfn, corners, shared_edges, corner_normals, coord_convert)
+
+    # COLOR_0 is RGB or RGBA per vertex; Maya keeps colours on face corners.
+    colored = [corner for corner, color in enumerate(corner_colors) if color is not None]
+    if colored:
+        color_set = mfn.createColorSet("colorSet1", False)
+        mfn.setCurrentColorSetName(color_set)
+        mfn.setFaceVertexColors(
+            om.MColorArray([om.MColor(corner_colors[corner]) for corner in colored]),
+            om.MIntArray([corner // 3 for corner in colored]),
+            om.MIntArray([corners[corner] for corner in colored]),
+        )
 
     # Material assignment (skipped if materials list is empty): the whole
     # shape when every primitive has the same material, else per face range.

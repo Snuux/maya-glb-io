@@ -966,11 +966,14 @@ def check_custom_normals():
     print("custom normals ok")
 
 
+FOLD_POINTS = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+               (0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)]
+
+
 def fold(buffer):
     """Two sides at a right angle with their own vertices and normals, the
     UVs running on across the fold."""
-    points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
-              (0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)]
+    points = FOLD_POINTS
     normals = [(0, 0, 1)] * 4 + [(0, -1, 0)] * 4
     uvs = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 1), (1, 1), (1, 2), (0, 2)]
     return {
@@ -991,6 +994,45 @@ def check_fold():
     assert hard_edges(shape) == 1 and not locked_normals(shape), \
         (hard_edges(shape), locked_normals(shape))
     print("fold ok")
+
+
+def check_import_colors():
+    """COLOR_0 lands in the current colour set, each corner with its colour,
+    here from a normalized RGB accessor. Colours that differ at the fold do
+    not keep its vertices apart."""
+    def color(side, point):
+        return (point[0] * 0.5 + side * 0.25, point[1] * 0.5, point[2] * 0.5 + 0.25)
+
+    def colored_fold(buffer):
+        prim = fold(buffer)
+        rows = [tuple(int(round(c * 65535)) for c in color(i // 4, point))
+                for i, point in enumerate(FOLD_POINTS)]
+        prim["attributes"]["COLOR_0"] = buffer.add(rows, "VEC3", USHORT)
+        buffer.accessors[-1]["normalized"] = True
+        return prim
+
+    shape = import_one("colored", colored_fold)
+    assert cmds.polyEvaluate(shape, vertex=True) == 6
+    assert cmds.polyColorSet(shape, query=True, currentColorSet=True) == ["colorSet1"]
+    mesh = mesh_fn(shape)
+    points = mesh.getPoints()
+    got = mesh.getFaceVertexColors()
+    corner = 0
+    for face in range(mesh.numPolygons):
+        side = 0 if mesh.getPolygonNormal(face).z > 0.5 else 1
+        for vertex in mesh.getPolygonVertices(face):
+            point = points[vertex] / 100.0
+            want = color(side, (point.x, point.y, point.z)) + (1.0,)
+            assert all(close(a, b) for a, b in zip(got[corner], want)), \
+                (face, vertex, got[corner], want)
+            corner += 1
+
+    # The namespace clean-up the import defers, then the import in one step.
+    cmds.undo()
+    assert cmds.undoInfo(query=True, undoName=True) == "glb_io import"
+    cmds.undo()
+    assert not mesh_shapes(), mesh_shapes()
+    print("colors ok")
 
 
 def check_merge():
@@ -1073,6 +1115,7 @@ def main():
     check_fold()
     check_sphere()
     check_custom_normals()
+    check_import_colors()
     check_merge()
     check_names()
     check_target_names()
