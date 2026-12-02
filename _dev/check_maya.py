@@ -603,6 +603,8 @@ def check_normals():
     gltf = exported([cube], "hard.glb")
     triangles = corners(gltf, gltf.doc["meshes"][0]["primitives"][0])
     assert len(triangles) == 12 and all(flat(t) for t in triangles), triangles
+    attrs = gltf.doc["meshes"][0]["primitives"][0]["attributes"]
+    assert "TANGENT" not in attrs, "engines compute tangents themselves"
 
     cmds.file(new=True, force=True)
     plane = cmds.polyPlane(name="tilted", subdivisionsX=2, subdivisionsY=2,

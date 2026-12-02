@@ -13,7 +13,8 @@ _glb_export.
 
 Mesh extraction is adapted from maya_anno_addon/_glb_writer.py but generalised
 (no Anno meter-only assumption): geometry is unwelded per-face-vertex, normals
-are the object-space normals of each face corner, tangents are UV-derived vec4, TEXCOORD_0 has V
+are the object-space normals of each face corner, no tangents (engines
+compute them from normals and UVs), TEXCOORD_0 has V
 flipped to glTF top-left, COLOR_0 emitted as float vec4 when a colour set
 exists.
 
@@ -523,7 +524,6 @@ class _SceneBuilder(object):
 
         positions = []
         normals = []
-        tangents = []
         uvs = []
         colors = []
         indices = []
@@ -543,10 +543,6 @@ class _SceneBuilder(object):
             for tri_i in range(triangle_count):
                 base = tri_i * 3
                 tri_globals = [triangle_verts[base + j] for j in range(3)]
-
-                tri_uvs = (_tri_uvs(poly_iter, tri_globals, u_arr, v_arr)
-                           if has_uvs else None)
-                tri_tangent = _compute_tri_tangent(pos_array, tri_globals, tri_uvs)
 
                 for j in range(3):
                     vg = tri_globals[j]
@@ -576,10 +572,6 @@ class _SceneBuilder(object):
                             normals.extend([n.x, n.y, n.z])
                     except RuntimeError:
                         normals.extend([0.0, 1.0, 0.0])
-
-                    # TANGENT (vec4, w=1 right-handed)
-                    tangents.extend([tri_tangent[0], tri_tangent[1],
-                                     tri_tangent[2], 1.0])
 
                     # TEXCOORD_0 (flip V to glTF top-left)
                     if has_uvs:
@@ -621,7 +613,6 @@ class _SceneBuilder(object):
             positions=positions,
             indices=indices,
             normals=normals,
-            tangents=tangents,
             texcoords=uvs,
             more_texcoords=more_uvs,
             colors=colors,
@@ -1396,41 +1387,6 @@ def _find_local_face_vertex(poly_iter, global_vertex_idx):
         if gv == global_vertex_idx:
             return local_i
     return 0
-
-
-def _tri_uvs(poly_iter, tri_globals, u_arr, v_arr):
-    out = []
-    for g in tri_globals:
-        try:
-            local_fv = _find_local_face_vertex(poly_iter, g)
-            uv_idx = poly_iter.getUVIndex(local_fv)
-            out.append((float(u_arr[uv_idx]), 1.0 - float(v_arr[uv_idx])))
-        except (RuntimeError, IndexError):
-            out.append((0.0, 0.0))
-    return out
-
-
-def _compute_tri_tangent(pos_array, tri_globals, tri_uvs):
-    if not tri_uvs:
-        return (1.0, 0.0, 0.0)
-    p1 = pos_array[tri_globals[0]]
-    p2 = pos_array[tri_globals[1]]
-    p3 = pos_array[tri_globals[2]]
-    e1 = (p2.x - p1.x, p2.y - p1.y, p2.z - p1.z)
-    e2 = (p3.x - p1.x, p3.y - p1.y, p3.z - p1.z)
-    duv1 = (tri_uvs[1][0] - tri_uvs[0][0], tri_uvs[1][1] - tri_uvs[0][1])
-    duv2 = (tri_uvs[2][0] - tri_uvs[0][0], tri_uvs[2][1] - tri_uvs[0][1])
-    denom = duv1[0] * duv2[1] - duv2[0] * duv1[1]
-    if abs(denom) < 1e-8:
-        return (1.0, 0.0, 0.0)
-    f = 1.0 / denom
-    tx = f * (duv2[1] * e1[0] - duv1[1] * e2[0])
-    ty = f * (duv2[1] * e1[1] - duv1[1] * e2[1])
-    tz = f * (duv2[1] * e1[2] - duv1[1] * e2[2])
-    length = (tx * tx + ty * ty + tz * tz) ** 0.5
-    if length < 1e-8:
-        return (1.0, 0.0, 0.0)
-    return (tx / length, ty / length, tz / length)
 
 
 # ---------------------------------------------------------------------------
