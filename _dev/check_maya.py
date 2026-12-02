@@ -764,8 +764,165 @@ def check_one_shape():
     print("one shape ok")
 
 
+def border_edges(shape):
+    return [e for e in range(cmds.polyEvaluate(shape, edge=True))
+            if len(cmds.polyInfo("%s.e[%d]" % (shape, e), edgeToFace=True)[0].split()) == 3]
+
+
+def flat_cube(buffer):
+    """A cube as exporters write it: four vertices per side, each with the
+    side's normal and its own square of UVs."""
+    points, normals, uvs, indices = [], [], [], []
+    for axis in range(3):
+        for sign in (1, -1):
+            normal = [0, 0, 0]
+            normal[axis] = sign
+            u = [0, 0, 0]
+            u[(axis + 1) % 3] = sign
+            v = [0, 0, 0]
+            v[(axis + 2) % 3] = 1
+            first = len(points)
+            for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                points.append(tuple(normal[i] + a * u[i] + b * v[i] for i in range(3)))
+                normals.append(tuple(normal))
+                uvs.append((first // 4 * 2 + (a + 1) / 2.0, (b + 1) / 2.0))
+            indices += [first, first + 1, first + 2, first, first + 2, first + 3]
+    return {
+        "attributes": {
+            "POSITION": buffer.add(points, "VEC3", minmax=True),
+            "NORMAL": buffer.add(normals, "VEC3"),
+            "TEXCOORD_0": buffer.add(uvs, "VEC2"),
+        },
+        "indices": buffer.add(indices, "SCALAR", UINT),
+    }
+
+
+def import_one(name, prim):
+    cmds.file(new=True, force=True)
+    buffer = Buffer()
+    doc = buffer.finish({
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": name, "mesh": 0}],
+        "meshes": [{"primitives": [prim(buffer)]}],
+    })
+    importer.import_file(write(name + ".gltf", doc), dict(IMPORT_OPTIONS))
+    shapes = mesh_shapes()
+    assert len(shapes) == 1, shapes
+    return shapes[0]
+
+
+def check_cube():
+    shape = import_one("cube", flat_cube)
+    assert cmds.polyEvaluate(shape, vertex=True) == 8, cmds.polyEvaluate(shape, vertex=True)
+    assert not border_edges(shape), border_edges(shape)
+    assert cmds.polyEvaluate(shape, uvShell=True) == 6
+    print("cube ok")
+
+
+def fold(buffer):
+    """Two sides at a right angle with their own vertices and normals, the
+    UVs running on across the fold."""
+    points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0),
+              (0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)]
+    normals = [(0, 0, 1)] * 4 + [(0, -1, 0)] * 4
+    uvs = [(0, 0), (1, 0), (1, 1), (0, 1), (0, 1), (1, 1), (1, 2), (0, 2)]
+    return {
+        "attributes": {
+            "POSITION": buffer.add(points, "VEC3", minmax=True),
+            "NORMAL": buffer.add(normals, "VEC3"),
+            "TEXCOORD_0": buffer.add(uvs, "VEC2"),
+        },
+        "indices": buffer.add([0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7], "SCALAR", UINT),
+    }
+
+
+def check_fold():
+    shape = import_one("fold", fold)
+    assert cmds.polyEvaluate(shape, vertex=True) == 6
+    assert len(border_edges(shape)) == 6, border_edges(shape)
+    assert cmds.polyEvaluate(shape, uvShell=True) == 1
+    print("fold ok")
+
+
+def check_merge():
+    """Vertices at one place merge unless their skin weights or morph deltas
+    differ; the merged mesh still skins, morphs, and undoes as one step."""
+    cmds.file(new=True, force=True)
+    cmds.undoInfo(state=True)
+    buffer = Buffer()
+    # Two primitives meet on the row y=1. There the vertex at x=0 agrees in
+    # both, x=1 has other weights and x=2 another morph delta.
+    rows = {0: [], 1: []}
+    for part, (low, high) in enumerate(((0, 1), (1, 2))):
+        for y in (low, high):
+            for x in (0, 1, 2):
+                spine = y / 2.0
+                if (x, y) == (1, 1):
+                    spine = 0.5 + 0.1 * part
+                lift = 0.5 * part if (x, y) == (2, 1) else 0.0
+                rows[part].append(((x, y, 0), spine, (0, 0, lift)))
+    prims = []
+    for part in (0, 1):
+        points = [row[0] for row in rows[part]]
+        prims.append({
+            "attributes": {
+                "POSITION": buffer.add(points, "VEC3", minmax=True),
+                "JOINTS_0": buffer.add([(0, 1, 0, 0)] * 6, "VEC4", USHORT),
+                "WEIGHTS_0": buffer.add([(1 - r[1], r[1], 0, 0) for r in rows[part]], "VEC4"),
+            },
+            "indices": buffer.add([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4], "SCALAR", UINT),
+            "targets": [{"POSITION": buffer.add([r[2] for r in rows[part]], "VEC3",
+                                                minmax=True)}],
+        })
+    identity = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+    up = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -1, 0, 1)
+    doc = buffer.finish({
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [
+            {"name": "strip", "mesh": 0, "skin": 0},
+            {"name": "hip", "children": [2]},
+            {"name": "spine", "translation": [0, 1, 0]},
+        ],
+        "meshes": [{"primitives": prims, "weights": [0]}],
+        "skins": [{"joints": [1, 2], "inverseBindMatrices": buffer.add([identity, up], "MAT4")}],
+    })
+    before = set(cmds.ls())
+    importer.import_file(write("merge.gltf", doc), dict(IMPORT_OPTIONS))
+    shapes = mesh_shapes()
+    assert len(shapes) == 1, shapes
+    shape = shapes[0]
+    assert cmds.polyEvaluate(shape, vertex=True) == 11, cmds.polyEvaluate(shape, vertex=True)
+    assert cmds.polyEvaluate(shape, face=True) == 8
+
+    # Move the spine joint 1 m along z and turn the morph on: each vertex
+    # lands where its own weight and delta put it.
+    cmds.setAttr(cmds.ls("spine", type="joint")[0] + ".translateZ", 100.0)
+    cmds.setAttr(cmds.ls(type="blendShape")[0] + ".weight[0]", 1.0)
+    want = sorted(set(
+        (x * 100.0, y * 100.0, round(100.0 * (spine + lift[2]), 3))
+        for part in (0, 1) for (x, y, _z), spine, lift in rows[part]))
+    got = sorted(
+        tuple(round(c, 3) for c in cmds.pointPosition("%s.vtx[%d]" % (shape, v), world=True))
+        for v in range(11))
+    assert got == want, (got, want)
+
+    # The morph weight, the joint, the namespace clean-up the import defers,
+    # then the import as one step.
+    for _ in range(3):
+        cmds.undo()
+    assert cmds.undoInfo(query=True, undoName=True) == "glb_io import"
+    cmds.undo()
+    assert set(cmds.ls()) == before, set(cmds.ls()) ^ before
+    print("merge ok")
+
+
 def main():
     check_one_shape()
+    check_cube()
+    check_fold()
+    check_merge()
     check_names()
     check_target_names()
     check_cubic()

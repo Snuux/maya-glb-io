@@ -1151,21 +1151,69 @@ def _build_shape(gltf, prims, name, materials, parent,
         return
 
     positions = []
-    corners = []      # vertex index per face corner, three per triangle
-    corner_uvs = []   # (u, v) per face corner, None where the primitive has none
     for part in parts:
-        offset = len(positions)
+        part["offset"] = len(positions)
         positions.extend(part["positions"])
-        part["first_face"] = len(corners) // 3
+
+    # Every vertex's morph deltas and skin weights. A primitive without a delta
+    # for a target does not move under it; one without a weight set gets zero
+    # weights in it.
+    targets = []
+    for ti in range(max(len(part["targets"]) for part in parts)):
+        deltas = []
+        for part in parts:
+            own = part["targets"][ti] if ti < len(part["targets"]) else None
+            deltas.extend(own or [(0.0, 0.0, 0.0)] * len(part["positions"]))
+        targets.append(deltas)
+    skin_sets = []
+    for set_n in range(max(len(part["skin"]) for part in parts)):
+        joints, weights = [], []
+        for part in parts:
+            empty = [(0, 0, 0, 0)] * len(part["positions"])
+            own = part["skin"][set_n] if set_n < len(part["skin"]) else (empty, empty)
+            joints.extend(own[0])
+            weights.extend(own[1])
+        skin_sets.append((joints, weights))
+
+    # Vertices at one place merge when their morph deltas and skin weights
+    # agree too: the file splits a vertex for what Maya keeps on face corners
+    # (UVs, normals, colours). `kept` is the file vertex each Maya vertex is.
+    columns = [positions] + targets + [rows for pair in skin_sets for rows in pair]
+    merged = {}
+    kept = []
+    vertex_of = []
+    for key in zip(*columns):
+        vertex = merged.setdefault(key, len(kept))
+        if vertex == len(kept):
+            kept.append(len(vertex_of))
+        vertex_of.append(vertex)
+
+    corners = []       # Maya vertex per face corner, three per triangle
+    corner_files = []  # file vertex per face corner
+    corner_uvs = []    # (u, v) per face corner, None where the primitive has none
+    for part in parts:
+        offset = part["offset"]
+        indices = part["indices"]
         uvs = part["uvs"]
-        for idx in part["indices"]:
-            corners.append(idx + offset)
-            corner_uvs.append(uvs[idx] if uvs else None)
+        part["first_face"] = len(corners) // 3
+        for start in range(0, len(indices) - 2, 3):
+            triangle = indices[start:start + 3]
+            a, b, c = [vertex_of[idx + offset] for idx in triangle]
+            # A triangle with two corners on one vertex has no area, and
+            # MFnMesh.create would drop it, shifting every face after it.
+            if a == b or b == c or a == c:
+                continue
+            corners += (a, b, c)
+            corner_files += [idx + offset for idx in triangle]
+            corner_uvs += [uvs[idx] if uvs else None for idx in triangle]
         part["last_face"] = len(corners) // 3 - 1
     num_tris = len(corners) // 3
+    if not num_tris:
+        return
 
     points = om.MPointArray()
-    for p in positions:
+    for i in kept:
+        p = positions[i]
         x, y, z = coord_convert((p[0], p[1], p[2]))
         points.append(om.MPoint(x, y, z))
 
@@ -1176,25 +1224,33 @@ def _build_shape(gltf, prims, name, materials, parent,
     mfn = om.MFnMesh()
     mfn.create(points, poly_counts, poly_connects, parent=transform_obj)
 
-    # UVs are per face corner; corners of one vertex with the same UV share it.
-    # glTF's V origin is the top, Maya's the bottom.
+    # UVs are per face corner. The corners of a file vertex share a UV, and so
+    # do the corners on both faces of an edge whose UVs agree at both ends;
+    # elsewhere a merged vertex keeps its UV seam. glTF's V origin is the top,
+    # Maya's the bottom.
     if any(uv is not None for uv in corner_uvs):
+        same_uv = list(range(len(positions)))
+        for ends in _shared_edges(corners):
+            if all(corner_uvs[a] == corner_uvs[b] for a, b in ends):
+                for a, b in ends:
+                    same_uv[_root(same_uv, corner_files[a])] = _root(same_uv, corner_files[b])
         uv_index = {}
         uv_ids = om.MIntArray()
         uv_counts = om.MIntArray()
+        u_array = om.MFloatArray()
+        v_array = om.MFloatArray()
         for face in range(num_tris):
             if corner_uvs[face * 3] is None:
                 uv_counts.append(0)
                 continue
             uv_counts.append(3)
             for corner in range(face * 3, face * 3 + 3):
-                key = (corners[corner], corner_uvs[corner])
-                uv_ids.append(uv_index.setdefault(key, len(uv_index)))
-        u_array = om.MFloatArray(len(uv_index), 0.0)
-        v_array = om.MFloatArray(len(uv_index), 0.0)
-        for (_vertex, uv), uv_id in uv_index.items():
-            u_array[uv_id] = uv[0]
-            v_array[uv_id] = 1.0 - uv[1]
+                key = _root(same_uv, corner_files[corner])
+                if key not in uv_index:
+                    uv_index[key] = len(uv_index)
+                    u_array.append(corner_uvs[corner][0])
+                    v_array.append(1.0 - corner_uvs[corner][1])
+                uv_ids.append(uv_index[key])
         try:
             mfn.setUVs(u_array, v_array)
             mfn.assignUVs(uv_counts, uv_ids)
@@ -1208,6 +1264,10 @@ def _build_shape(gltf, prims, name, materials, parent,
     for part in parts:
         mat_idx = part["material"]
         target = shape_path
+        if part["last_face"] < part["first_face"]:
+            # Every triangle of it had no area once merged.
+            prim_metadata.append((target, mat_idx))
+            continue
         if not one_material:
             target = "%s.f[%d:%d]" % (shape_path, part["first_face"], part["last_face"])
         if materials and mat_idx is not None and mat_idx < len(materials):
@@ -1232,20 +1292,12 @@ def _build_shape(gltf, prims, name, materials, parent,
     # `targets`; non-morph primitives skip all of this and behave exactly as
     # before. Built BEFORE the skin job is queued so the blendShape lands
     # frontOfChain (morph deforms the base geometry, then the skinCluster
-    # deforms the morphed result — the usual rig order). A primitive without a
-    # delta for a target does not move under it.
-    target_count = max(len(part["targets"]) for part in parts)
-    if target_count:
-        targets = []
-        for ti in range(target_count):
-            deltas = []
-            for part in parts:
-                own = part["targets"][ti] if ti < len(part["targets"]) else None
-                deltas.extend(own or [(0.0, 0.0, 0.0)] * len(part["positions"]))
-            targets.append(deltas)
+    # deforms the morphed result — the usual rig order).
+    if targets:
         try:
             _build_morph_targets(
-                targets, name, shape_path, points,
+                [[deltas[i] for i in kept] for deltas in targets],
+                name, shape_path, points,
                 poly_counts, poly_connects, coord_convert,
                 node_index, default_weights, target_names, node_to_blendshape,
             )
@@ -1257,28 +1309,42 @@ def _build_shape(gltf, prims, name, materials, parent,
     # Queue a skin job if this shape is part of a skinned mesh instance.
     # We can't build the skinCluster yet — joints don't exist, and shape DAG
     # paths may still change during the flatten pass. _build_skins() drains
-    # this queue after flatten/centering. A primitive without a weight set
-    # gets zero weights in it.
-    set_count = max(len(part["skin"]) for part in parts)
-    if skinned and set_count:
-        joint_indices = [[] for _ in range(set_count)]
-        weight_values = [[] for _ in range(set_count)]
-        for part in parts:
-            empty = [(0, 0, 0, 0)] * len(part["positions"])
-            for set_n in range(set_count):
-                if set_n < len(part["skin"]):
-                    joints, weights = part["skin"][set_n]
-                else:
-                    joints, weights = empty, empty
-                joint_indices[set_n].extend(joints)
-                weight_values[set_n].extend(weights)
+    # this queue after flatten/centering.
+    if skinned and skin_sets:
+        joint_indices = [[joints[i] for i in kept] for joints, _ in skin_sets]
+        weight_values = [[weights[i] for i in kept] for _, weights in skin_sets]
         skin_jobs.append({
             "shape": shape_path,
             "skin_index": skin_index,
             "joints_sets": joint_indices,    # list of [(j0,j1,j2,j3), ...]
             "weights_sets": weight_values,   # list of [(w0,w1,w2,w3), ...]
-            "vertex_count": len(positions),
+            "vertex_count": len(kept),
         })
+
+
+def _shared_edges(corners):
+    """Each edge two triangles share, as its two ends: per end, the corner of
+    either triangle there. `corners` holds the vertex of each face corner,
+    three per triangle."""
+    edges = {}
+    for corner, vertex in enumerate(corners):
+        following = corner - corner % 3 + (corner + 1) % 3
+        other = corners[following]
+        if vertex < other:
+            edges.setdefault((vertex, other), []).append((corner, following))
+        else:
+            edges.setdefault((other, vertex), []).append((following, corner))
+    for sides in edges.values():
+        if len(sides) == 2:
+            yield list(zip(sides[0], sides[1]))
+
+
+def _root(groups, item):
+    """The group `item` belongs to, in a union-find list."""
+    while groups[item] != item:
+        groups[item] = groups[groups[item]]
+        item = groups[item]
+    return item
 
 
 # ---------------------------------------------------------------------------
