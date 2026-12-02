@@ -12,7 +12,8 @@ _materials_export), dedupes materials + images, and writes a .glb or .gltf via
 _glb_export.
 
 Mesh extraction is adapted from maya_anno_addon/_glb_writer.py but generalised
-(no Anno meter-only assumption): geometry is unwelded per-face-vertex, normals
+(no Anno meter-only assumption): face corners that agree in every attribute
+share a vertex, normals
 are the object-space normals of each face corner, no tangents (engines
 compute them from normals and UVs), TEXCOORD_0 has V
 flipped to glTF top-left, COLOR_0 is the current colour set when one exists.
@@ -446,9 +447,9 @@ class _SceneBuilder(object):
             )
             morph_info = None
 
-        # We need the original mesh vertex id per unwelded face-vertex whenever
+        # We need the original mesh vertex id per written vertex whenever
         # skin OR morph export is active (both map per-original-vertex data onto
-        # the unwelded POSITION stream).
+        # the POSITION stream).
         need_orig_vids = bool(skin_info or morph_info)
 
         for sg_name in sg_order:
@@ -462,12 +463,12 @@ class _SceneBuilder(object):
             if prim is None or prim.vertex_count() == 0:
                 continue
 
-            # Skin attributes for this primitive's unwelded vertices.
+            # Skin attributes for this primitive's vertices.
             if skin_info and orig_vids:
                 self._attach_skin_attrs(prim, orig_vids, skin_info)
                 prim.joints = [slots[j] for j in prim.joints]
 
-            # Morph-target deltas for this primitive's unwelded vertices.
+            # Morph-target deltas for this primitive's vertices.
             if morph_info and orig_vids:
                 self._attach_morph_targets(prim, orig_vids, morph_info)
 
@@ -494,13 +495,13 @@ class _SceneBuilder(object):
     def _extract_primitive(self, dag, mfn, face_indices, world_mat,
                            orig_vids_out=None):
         # type: (Any, Any, List[int], Any, Optional[list]) -> Optional[GX.Primitive]
-        """Unweld the given faces into flat glTF arrays. Adapted + generalised
-        from maya_anno_addon/_glb_writer._extract_unwelded_filtered.
+        """The given faces as flat glTF arrays, one vertex per distinct face
+        corner. Adapted + generalised from
+        maya_anno_addon/_glb_writer._extract_unwelded_filtered.
 
         When `orig_vids_out` is a list, the ORIGINAL mesh vertex id of each
-        emitted (unwelded) face-vertex is appended to it, parallel 1:1 with the
-        POSITION stream. Skin export uses this to look up per-vertex weights for
-        the unwelded vertices."""
+        written vertex is appended to it, parallel 1:1 with the POSITION
+        stream. Skin and morph export use it to look up per-vertex data."""
         pos_array = mfn.getPoints(om.MSpace.kObject)
         has_uvs = mfn.numUVs() > 0
         u_arr, v_arr = (mfn.getUVs() if has_uvs else (None, None))
@@ -529,7 +530,11 @@ class _SceneBuilder(object):
 
         face_set = set(face_indices)
         poly_iter = om.MItMeshPolygon(dag)
-        next_vid = 0
+        us = self.unit_scale
+        # Corners that agree in every attribute share a vertex. The key starts
+        # with the Maya vertex id, so skin weights and morph deltas, which
+        # belong to that vertex, carry over unchanged.
+        welded = {}
 
         while not poly_iter.isDone():
             face_idx = poly_iter.index()
@@ -538,70 +543,50 @@ class _SceneBuilder(object):
                 continue
 
             _tri_points, triangle_verts = poly_iter.getTriangles()
-            triangle_count = len(triangle_verts) // 3
-            for tri_i in range(triangle_count):
-                base = tri_i * 3
-                tri_globals = [triangle_verts[base + j] for j in range(3)]
+            for vg in triangle_verts:
+                local = _find_local_face_vertex(poly_iter, vg)
 
-                for j in range(3):
-                    vg = tri_globals[j]
+                p = pos_array[vg]
+                if world_mat is not None:
+                    p = om.MPoint(p) * world_mat
 
-                    # POSITION
-                    p = pos_array[vg]
-                    if world_mat is not None:
-                        wp = om.MPoint(p) * world_mat
-                        positions.extend([wp.x / self.unit_scale,
-                                          wp.y / self.unit_scale,
-                                          wp.z / self.unit_scale])
-                    else:
-                        positions.extend([p.x / self.unit_scale,
-                                          p.y / self.unit_scale,
-                                          p.z / self.unit_scale])
+                # NORMAL of the face corner: keeps hard edges and set normals.
+                try:
+                    n = poly_iter.getNormal(local, om.MSpace.kObject)
+                    if normal_mat is not None:
+                        n = n * normal_mat
+                        n.normalize()
+                    normal = (n.x, n.y, n.z)
+                except RuntimeError:
+                    normal = (0.0, 1.0, 0.0)
 
-                    # NORMAL of the face corner: keeps hard edges and set normals.
-                    try:
-                        n = poly_iter.getNormal(
-                            _find_local_face_vertex(poly_iter, vg), om.MSpace.kObject
-                        )
-                        if normal_mat is not None:
-                            nv = om.MVector(n.x, n.y, n.z) * normal_mat
-                            nv.normalize()
-                            normals.extend([nv.x, nv.y, nv.z])
-                        else:
-                            normals.extend([n.x, n.y, n.z])
-                    except RuntimeError:
-                        normals.extend([0.0, 1.0, 0.0])
+                # TEXCOORD_0, then the other sets (flip V to glTF top-left)
+                corner_uvs = []
+                if has_uvs:
+                    corner_uvs.append(_corner_uv(poly_iter, local, u_arr, v_arr))
+                for set_name, set_u, set_v in more_sets:
+                    corner_uvs.append(
+                        _corner_uv(poly_iter, local, set_u, set_v, set_name)
+                    )
 
-                    # TEXCOORD_0 (flip V to glTF top-left)
-                    if has_uvs:
-                        try:
-                            local_fv = _find_local_face_vertex(poly_iter, vg)
-                            uv_idx = poly_iter.getUVIndex(local_fv)
-                            uvs.extend([float(u_arr[uv_idx]),
-                                        1.0 - float(v_arr[uv_idx])])
-                        except (RuntimeError, IndexError):
-                            uvs.extend([0.0, 0.0])
-                    for (set_name, set_u, set_v), out in zip(more_sets, more_uvs):
-                        try:
-                            local_fv = _find_local_face_vertex(poly_iter, vg)
-                            uv_idx = poly_iter.getUVIndex(local_fv, set_name)
-                            out.extend([float(set_u[uv_idx]),
-                                        1.0 - float(set_v[uv_idx])])
-                        except (RuntimeError, IndexError):
-                            out.extend([0.0, 0.0])
+                color = (tuple(_face_vertex_color(poly_iter, local))
+                         if has_colors else ())
 
-                    # COLOR_0
-                    if has_colors:
-                        colors.extend(_face_vertex_color(
-                            poly_iter, _find_local_face_vertex(poly_iter, vg)
-                        ))
-
-                    # Track the original mesh vertex id for skin-weight lookup.
+                key = (vg, normal, tuple(corner_uvs), color)
+                index = welded.get(key)
+                if index is None:
+                    index = welded[key] = len(welded)
+                    positions.extend([p.x / us, p.y / us, p.z / us])
+                    normals.extend(normal)
+                    if corner_uvs:
+                        uvs.extend(corner_uvs[0])
+                    for out, uv in zip(more_uvs, corner_uvs[1:]):
+                        out.extend(uv)
+                    colors.extend(color)
+                    # The original mesh vertex id, for skin and morph lookup.
                     if orig_vids_out is not None:
                         orig_vids_out.append(vg)
-
-                    indices.append(next_vid)
-                    next_vid += 1
+                indices.append(index)
 
             poly_iter.next()
 
@@ -734,7 +719,7 @@ class _SceneBuilder(object):
 
     def _attach_skin_attrs(self, prim, orig_vids, skin_info):
         """Fill prim.joints / prim.weights (4 per vertex) from the precomputed
-        per-original-vertex weights, aligned to the unwelded POSITION stream."""
+        per-original-vertex weights, aligned to the POSITION stream."""
         per_vertex = skin_info["per_vertex"]
         joints = []
         weights = []
@@ -895,7 +880,7 @@ class _SceneBuilder(object):
 
     def _attach_morph_targets(self, prim, orig_vids, morph_info):
         """Build prim.morph_targets: one {"POSITION": [dx,dy,dz, ...]} per target
-        group, with deltas scattered onto the unwelded POSITION stream via the
+        group, with deltas scattered onto the POSITION stream via the
         original vertex ids."""
         groups = morph_info["deltas"]
         targets = []
@@ -1378,6 +1363,19 @@ def _face_vertex_color(poly_iter, local_vertex):
         return [1.0, 1.0, 1.0, 1.0]
     c = poly_iter.getColor(local_vertex)
     return [c.r, c.g, c.b, c.a]
+
+
+def _corner_uv(poly_iter, local_vertex, u_arr, v_arr, uv_set=None):
+    """(u, v) of a face corner, V flipped to glTF's top-left; (0, 0) if the
+    face has no UVs in that set."""
+    try:
+        if uv_set:
+            uv_idx = poly_iter.getUVIndex(local_vertex, uv_set)
+        else:
+            uv_idx = poly_iter.getUVIndex(local_vertex)
+        return (float(u_arr[uv_idx]), 1.0 - float(v_arr[uv_idx]))
+    except (RuntimeError, IndexError):
+        return (0.0, 0.0)
 
 
 def _find_local_face_vertex(poly_iter, global_vertex_idx):

@@ -674,6 +674,57 @@ def check_instances():
     print("instances ok")
 
 
+def check_weld():
+    """Corners that agree share a vertex; each keeps its Maya vertex's skin
+    weights and morph delta."""
+    cmds.file(new=True, force=True)
+    cube = cmds.polyCube(name="box", constructionHistory=False)[0]
+    target = cmds.duplicate(cube, name="wide")[0]
+    for index in range(8):
+        cmds.move(index, 0, 0, "%s.vtx[%d]" % (target, index), relative=True)
+    cmds.blendShape(target, cube)
+    cmds.delete(target)
+    cmds.select(clear=True)
+    cmds.joint(name="low", position=(0, -1, 0))
+    cmds.joint(name="high", position=(0, 1, 0))
+    skin = cmds.skinCluster("low", "high", cube, toSelectedBones=True)[0]
+    for index in range(8):
+        cmds.skinPercent(skin, "%s.vtx[%d]" % (cube, index),
+                         transformValue=[("high", index / 7.0), ("low", 1 - index / 7.0)])
+    by_place = {}
+    for index in range(8):
+        place = cmds.pointPosition("%s.vtx[%d]" % (cube, index), local=True)
+        by_place[tuple(round(x / 100.0, 4) for x in place)] = index
+
+    gltf = exported(cmds.ls(cube, "low", long=True), "weld.glb")
+    doc = gltf.doc
+    node = [n for n in doc["nodes"] if n.get("name") == "box"][0]
+    joint_names = [doc["nodes"][i]["name"] for i in doc["skins"][node["skin"]]["joints"]]
+    prim = doc["meshes"][node["mesh"]]["primitives"][0]
+    attrs = prim["attributes"]
+    positions = gltf.read_accessor(attrs["POSITION"])
+    assert len(positions) == 24 and len(gltf.read_accessor(prim["indices"])) == 36, \
+        len(positions)
+    rows = zip(positions, gltf.read_accessor(attrs["JOINTS_0"]),
+               gltf.read_accessor(attrs["WEIGHTS_0"]),
+               gltf.read_accessor(prim["targets"][0]["POSITION"]))
+    for position, joints, weights, delta in rows:
+        index = by_place[tuple(round(x, 4) for x in position)]
+        high = sum(w for j, w in zip(joints, weights) if joint_names[j] == "high")
+        assert close(high, index / 7.0, 1e-4), (index, joints, weights)
+        assert close(delta[0], index / 100.0) and close(delta[1], 0.0), (index, delta)
+
+    # A smooth mesh needs one vertex per UV point.
+    cmds.file(new=True, force=True)
+    sphere = cmds.polySphere(name="ball", constructionHistory=False)[0]
+    cmds.polySoftEdge(sphere, angle=180, constructionHistory=False)
+    gltf = exported([sphere], "smooth.glb")
+    count = gltf.doc["accessors"][
+        gltf.doc["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]["count"]
+    assert count == cmds.polyEvaluate(sphere, uvcoord=True), count
+    print("weld ok")
+
+
 def main():
     check_names()
     check_target_names()
@@ -689,6 +740,7 @@ def main():
     check_normals()
     check_shapes()
     check_instances()
+    check_weld()
     print("SUCCESS")
 
 
