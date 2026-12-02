@@ -75,6 +75,10 @@ _LIGHT_INTENSITY_SCALE_DEFAULT = 1.0 / 1000.0
 # Don't let a converted intensity exceed this (keeps a 100000-lux sun usable).
 _LIGHT_INTENSITY_MAX = 50.0
 
+# Two normals closer than 1 degree are the same normal: quantized and
+# re-exported files carry that much noise.
+_SAME_NORMAL = math.cos(math.radians(1.0))
+
 
 def build_scene(gltf, source_path, options=None):
     # type: (Gltf, str, Optional[dict]) -> dict
@@ -1022,7 +1026,7 @@ def _build_mesh(gltf, mesh_index, materials, name_prefix, parent,
 
 def _read_primitive(gltf, prim, name, skinned):
     """The vertex data of one triangle primitive, or None when it is skipped:
-    {"positions", "indices", "uvs", "skin": [(joints, weights) per set],
+    {"positions", "indices", "uvs", "normals", "skin": [(joints, weights) per set],
      "targets": [POSITION deltas per morph target], "material"}.
     The skin is read only when skinned."""
     attrs = prim.get("attributes", {})
@@ -1095,6 +1099,12 @@ def _read_primitive(gltf, prim, name, skinned):
         uvs = gltf.read_accessor(attrs["TEXCOORD_0"])
     else:
         uvs = None
+    if decoded is not None:
+        normals = decoded.get("NORMAL")
+    elif "NORMAL" in attrs:
+        normals = gltf.read_accessor(attrs["NORMAL"])
+    else:
+        normals = None
 
     # JOINTS_0/WEIGHTS_0 are required for skinned prims; _1 are optional
     # (8-influence rigs). glTF technically allows _2, _3 etc but they're
@@ -1131,6 +1141,7 @@ def _read_primitive(gltf, prim, name, skinned):
         "positions": positions,
         "indices": indices,
         "uvs": uvs,
+        "normals": normals,
         "skin": skin,
         "targets": [t.get("POSITION") for t in gltf.primitive_morph_targets(prim)],
         "material": prim.get("material"),
@@ -1191,10 +1202,12 @@ def _build_shape(gltf, prims, name, materials, parent,
     corners = []       # Maya vertex per face corner, three per triangle
     corner_files = []  # file vertex per face corner
     corner_uvs = []    # (u, v) per face corner, None where the primitive has none
+    corner_normals = []  # the file's normal per face corner, or None
     for part in parts:
         offset = part["offset"]
         indices = part["indices"]
         uvs = part["uvs"]
+        normals = part["normals"]
         part["first_face"] = len(corners) // 3
         for start in range(0, len(indices) - 2, 3):
             triangle = indices[start:start + 3]
@@ -1206,6 +1219,7 @@ def _build_shape(gltf, prims, name, materials, parent,
             corners += (a, b, c)
             corner_files += [idx + offset for idx in triangle]
             corner_uvs += [uvs[idx] if uvs else None for idx in triangle]
+            corner_normals += [normals[idx] if normals else None for idx in triangle]
         part["last_face"] = len(corners) // 3 - 1
     num_tris = len(corners) // 3
     if not num_tris:
@@ -1228,9 +1242,10 @@ def _build_shape(gltf, prims, name, materials, parent,
     # do the corners on both faces of an edge whose UVs agree at both ends;
     # elsewhere a merged vertex keeps its UV seam. glTF's V origin is the top,
     # Maya's the bottom.
+    shared_edges = list(_shared_edges(corners))
     if any(uv is not None for uv in corner_uvs):
         same_uv = list(range(len(positions)))
-        for ends in _shared_edges(corners):
+        for ends in shared_edges:
             if all(corner_uvs[a] == corner_uvs[b] for a, b in ends):
                 for a, b in ends:
                     same_uv[_root(same_uv, corner_files[a])] = _root(same_uv, corner_files[b])
@@ -1256,6 +1271,9 @@ def _build_shape(gltf, prims, name, materials, parent,
             mfn.assignUVs(uv_counts, uv_ids)
         except RuntimeError as e:
             om.MGlobal.displayWarning("[glb_io] UV assign failed for '%s': %s" % (name, e))
+
+    if any(normal is not None for normal in corner_normals):
+        _apply_normals(mfn, corners, shared_edges, corner_normals, coord_convert)
 
     # Material assignment (skipped if materials list is empty): the whole
     # shape when every primitive has the same material, else per face range.
@@ -1320,6 +1338,72 @@ def _build_shape(gltf, prims, name, materials, parent,
             "weights_sets": weight_values,   # list of [(w0,w1,w2,w3), ...]
             "vertex_count": len(kept),
         })
+
+
+def _apply_normals(mfn, corners, shared_edges, corner_normals, coord_convert):
+    """Give the mesh the file's normals the way a modeler would: an edge is
+    hard where its two faces have other normals at one of its ends, the mesh
+    computes its normals with the vertex normal method that matches the most
+    corners, and only the corners that still differ get locked normals."""
+    normals = []
+    for normal in corner_normals:
+        if normal is None:
+            normals.append(None)
+            continue
+        x, y, z = coord_convert((normal[0], normal[1], normal[2]))
+        length = math.sqrt(x * x + y * y + z * z)
+        normals.append((x / length, y / length, z / length) if length else None)
+
+    # An edge of more than two faces (a card welded to its back) stays hard.
+    soft = set()
+    for (a, b), (c, d) in shared_edges:
+        if _same_normal(normals[a], normals[b]) and _same_normal(normals[c], normals[d]):
+            soft.add(frozenset((corners[a], corners[c])))
+    smooth = [frozenset(mfn.getEdgeVertices(edge)) in soft
+              for edge in range(mfn.numEdges)]
+    _smooth_edges(mfn, smooth)
+
+    # Maya's own method (3, angle and area weighted) first; Blender writes
+    # angle weighted normals (1).
+    shape = mfn.fullPathName()
+    best = None
+    for method in (3, 1, 2, 0):
+        cmds.setAttr(shape + ".vertexNormalMethod", method)
+        differ = _corners_off_normal(om.MFnMesh(mfn.object()), normals)
+        if best is None or len(differ) < len(best[1]):
+            best = (method, differ)
+        if not differ:
+            break
+    method, differ = best
+    cmds.setAttr(shape + ".vertexNormalMethod", method)
+    if differ:
+        mfn.setFaceVertexNormals(
+            om.MVectorArray([om.MVector(normals[corner]) for corner in differ]),
+            om.MIntArray([corner // 3 for corner in differ]),
+            om.MIntArray([corners[corner] for corner in differ]),
+        )
+        # Locking a normal hardens its edges: the soft ones are joined again.
+        _smooth_edges(mfn, smooth)
+
+
+def _smooth_edges(mfn, smooth):
+    """Make each edge soft or hard, `smooth` holding a flag per edge."""
+    mfn.setEdgeSmoothings(list(range(len(smooth))), smooth)
+    mfn.cleanupEdgeSmoothing()
+    mfn.updateSurface()
+
+
+def _corners_off_normal(mfn, normals):
+    """The face corners whose normal in Maya is not the one in `normals`."""
+    computed = [(n.x, n.y, n.z) for n in mfn.getNormals()]
+    _counts, ids = mfn.getNormalIds()
+    return [corner for corner, (normal, normal_id) in enumerate(zip(normals, ids))
+            if not _same_normal(normal, computed[normal_id])]
+
+
+def _same_normal(a, b):
+    """True when either normal is missing or they are within _SAME_NORMAL."""
+    return not a or not b or a[0] * b[0] + a[1] * b[1] + a[2] * b[2] >= _SAME_NORMAL
 
 
 def _shared_edges(corners):

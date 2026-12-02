@@ -26,6 +26,7 @@ import maya.standalone  # noqa: E402
 
 maya.standalone.initialize()
 
+import maya.api.OpenMaya as om  # noqa: E402
 from maya import cmds  # noqa: E402
 
 from maya_glb_io import _draco, _gltf, _keys, _names, exporter, importer  # noqa: E402
@@ -797,7 +798,7 @@ def flat_cube(buffer):
     }
 
 
-def import_one(name, prim):
+def import_one(name, prim, options=IMPORT_OPTIONS):
     cmds.file(new=True, force=True)
     buffer = Buffer()
     doc = buffer.finish({
@@ -806,10 +807,41 @@ def import_one(name, prim):
         "nodes": [{"name": name, "mesh": 0}],
         "meshes": [{"primitives": [prim(buffer)]}],
     })
-    importer.import_file(write(name + ".gltf", doc), dict(IMPORT_OPTIONS))
+    importer.import_file(write(name + ".gltf", doc), dict(options))
     shapes = mesh_shapes()
     assert len(shapes) == 1, shapes
     return shapes[0]
+
+
+def mesh_fn(shape):
+    selection = om.MSelectionList()
+    selection.add(shape)
+    return om.MFnMesh(selection.getDagPath(0))
+
+
+def hard_edges(shape):
+    """Hard edges between two faces: Maya counts every border edge hard."""
+    mesh = mesh_fn(shape)
+    borders = set(border_edges(shape))
+    return sum(not mesh.isEdgeSmooth(edge) for edge in range(mesh.numEdges)
+               if edge not in borders)
+
+
+def locked_normals(shape):
+    mesh = mesh_fn(shape)
+    return sum(mesh.isNormalLocked(normal) for normal in range(mesh.numNormals))
+
+
+def assert_normals(shape, want):
+    """Every face corner has the normal want(point, face normal) gives."""
+    mesh = mesh_fn(shape)
+    points = mesh.getPoints()
+    for face in range(mesh.numPolygons):
+        face_normal = mesh.getPolygonNormal(face)
+        for vertex in mesh.getPolygonVertices(face):
+            got = mesh.getFaceVertexNormal(face, vertex)
+            expected = om.MVector(want(points[vertex], face_normal)).normal()
+            assert got * expected > 0.9998, (shape, face, vertex, got, expected)
 
 
 def check_cube():
@@ -817,7 +849,121 @@ def check_cube():
     assert cmds.polyEvaluate(shape, vertex=True) == 8, cmds.polyEvaluate(shape, vertex=True)
     assert not border_edges(shape), border_edges(shape)
     assert cmds.polyEvaluate(shape, uvShell=True) == 6
+    assert hard_edges(shape) == 12 and not locked_normals(shape), \
+        (hard_edges(shape), locked_normals(shape))
+    assert_normals(shape, lambda point, face_normal: face_normal)
+    # The default options also freeze the transforms.
+    shape = import_one("cube_default", flat_cube, {"skipMaterials": True})
+    assert hard_edges(shape) == 12 and not locked_normals(shape), \
+        (hard_edges(shape), locked_normals(shape))
     print("cube ok")
+
+
+def smooth_sphere(buffer, rows=8, columns=12):
+    """A UV sphere as exporters write it: seam and pole vertices repeated with
+    their own UVs, each normal the angle weighted average of its faces."""
+    points, uvs = [], []
+    for row in range(rows + 1):
+        phi = math.pi * row / rows
+        for column in range(columns + 1):
+            theta = 2 * math.pi * (column % columns) / columns
+            points.append(tuple(round(c, 6) for c in (
+                math.sin(phi) * math.cos(theta), math.cos(phi), math.sin(phi) * math.sin(theta))))
+            uvs.append((column / float(columns), row / float(rows)))
+    indices = []
+    for row in range(rows):
+        for column in range(columns):
+            a = row * (columns + 1) + column
+            b = a + columns + 1
+            indices += [a, a + 1, b, a + 1, b + 1, b]
+    sums = {}
+    for start in range(0, len(indices), 3):
+        corners = [om.MVector(points[i]) for i in indices[start:start + 3]]
+        face = (corners[1] - corners[0]) ^ (corners[2] - corners[0])
+        if face.length() < 1e-9:
+            continue
+        for k in range(3):
+            angle = (corners[(k + 1) % 3] - corners[k]).angle(corners[(k + 2) % 3] - corners[k])
+            key = points[indices[start + k]]
+            sums[key] = sums.get(key, om.MVector()) + face.normal() * angle
+    normals = [tuple(sums[point].normal()) for point in points]
+    return {
+        "attributes": {
+            "POSITION": buffer.add(points, "VEC3", minmax=True),
+            "NORMAL": buffer.add(normals, "VEC3"),
+            "TEXCOORD_0": buffer.add(uvs, "VEC2"),
+        },
+        "indices": buffer.add(indices, "SCALAR", UINT),
+    }, {point: sums[point].normal() for point in points}
+
+
+def check_sphere():
+    by_point = {}
+
+    def sphere(buffer):
+        prim, normals = smooth_sphere(buffer)
+        by_point.update(normals)
+        return prim
+
+    shape = import_one("sphere", sphere)
+    assert cmds.polyEvaluate(shape, vertex=True) == 7 * 12 + 2
+    assert not border_edges(shape) and not hard_edges(shape) and not locked_normals(shape), \
+        (border_edges(shape), hard_edges(shape), locked_normals(shape))
+    assert cmds.polyEvaluate(shape, uvShell=True) == 1
+    assert_normals(shape, lambda point, face_normal: by_point[
+        tuple(round(c / 100.0, 6) for c in (point.x, point.y, point.z))])
+    print("sphere ok")
+
+
+def check_two_sided():
+    """A card and its back at the same place, with opposite leaning normals:
+    each side keeps its own."""
+    front = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+    lean = [(0.3, 0.2, 1), (-0.3, 0.2, 1), (0.1, -0.4, 1), (0.2, 0.1, 1)]
+
+    def card(buffer):
+        return {
+            "attributes": {
+                "POSITION": buffer.add(front + front, "VEC3", minmax=True),
+                "NORMAL": buffer.add(lean + [(-x, -y, -z) for x, y, z in lean], "VEC3"),
+            },
+            "indices": buffer.add([0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6], "SCALAR", UINT),
+        }
+
+    def want(point, face_normal):
+        corner = front.index((round(point.x / 100.0), round(point.y / 100.0), 0))
+        side = 1 if face_normal.z > 0 else -1
+        return tuple(side * c for c in lean[corner])
+
+    shape = import_one("card", card)
+    assert cmds.polyEvaluate(shape, vertex=True) == 4
+    assert_normals(shape, want)
+    print("two sided ok")
+
+
+def custom_normals(buffer):
+    """A plane whose normals all lean one way, as baked into foliage cards."""
+    points = [(x, 0, z) for z in (0, 1, 2) for x in (0, 1, 2)]
+    indices = []
+    for z in range(2):
+        for x in range(2):
+            a = z * 3 + x
+            indices += [a, a + 3, a + 1, a + 1, a + 3, a + 4]
+    return {
+        "attributes": {
+            "POSITION": buffer.add(points, "VEC3", minmax=True),
+            "NORMAL": buffer.add([(0.6, 0.8, 0)] * 9, "VEC3"),
+        },
+        "indices": buffer.add(indices, "SCALAR", UINT),
+    }
+
+
+def check_custom_normals():
+    shape = import_one("leaning", custom_normals)
+    assert locked_normals(shape) and not hard_edges(shape), \
+        (locked_normals(shape), hard_edges(shape))
+    assert_normals(shape, lambda point, face_normal: (0.6, 0.8, 0))
+    print("custom normals ok")
 
 
 def fold(buffer):
@@ -842,6 +988,8 @@ def check_fold():
     assert cmds.polyEvaluate(shape, vertex=True) == 6
     assert len(border_edges(shape)) == 6, border_edges(shape)
     assert cmds.polyEvaluate(shape, uvShell=True) == 1
+    assert hard_edges(shape) == 1 and not locked_normals(shape), \
+        (hard_edges(shape), locked_normals(shape))
     print("fold ok")
 
 
@@ -921,7 +1069,10 @@ def check_merge():
 def main():
     check_one_shape()
     check_cube()
+    check_two_sided()
     check_fold()
+    check_sphere()
+    check_custom_normals()
     check_merge()
     check_names()
     check_target_names()
