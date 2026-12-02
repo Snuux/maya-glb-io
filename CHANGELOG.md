@@ -5,6 +5,36 @@ All notable changes to Maya GLB I/O are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-02
+
+### Changed
+- Material colours are converted between the scene's rendering space (ACEScg in a new
+  scene) and glTF's linear Rec.709, on export and on import (`baseColorFactor`,
+  `emissiveFactor`). They used to be written and read as stored, so a colour looked
+  different in an engine than in Maya. A scene whose colours were typed to look right in
+  the engine exports other colours now. With colour management off or a Rec.709 rendering
+  space nothing is converted; any other rendering space passes colours through with a
+  warning. Textures, vertex colours and the specular-glossiness extension are not touched.
+- Export no longer writes tangents: engines compute their own, and one tangent per triangle
+  kept every vertex apart.
+
+### Fixed
+- Export: materials assigned to faces are written, a primitive per material. They used to be
+  dropped.
+- Export: a mesh with vertex colours no longer stops the export. The current colour set is
+  written as COLOR_0, as normalized unsigned shorts.
+- Export: normals are those of the face corners, so hard edges stay hard and locked normals
+  are kept. Every normal used to be the smoothed vertex normal.
+- Export: every shape of a transform is written, not only the first.
+- Export: instances share one mesh.
+- Export: vertices are shared where position, normal, UVs and colour agree, instead of three
+  per triangle. Files are several times smaller.
+- Import: the primitives of a mesh import as one shape, with materials on faces.
+- Import: vertices split only for UVs, normals or colours are merged; skin weights and morph
+  targets are kept.
+- Import: the file's normals arrive as hard and soft edges, locked only where they differ.
+- Import: COLOR_0 is imported as the current colour set.
+
 ## [1.1.2] - 2026-11-24
 
 ### Fixed
