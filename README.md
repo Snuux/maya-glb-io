@@ -6,7 +6,15 @@ A fork of [annomodtutorials/maya-glb-io](https://github.com/annomodtutorials/may
 
 [bmaya-cli](https://github.com/Snuux/bmaya-cli) lets AI agents drive Maya and needs glTF both ways from one Python library. The original 1.0.1 wrote skinned characters that game engines bound in the wrong place, and exported scenes that are not in centimetres at the wrong size. The fixes live here so that bmaya can pin one known release.
 
+The original's 1.1.0 took in this fork's fixes up to 1.1.2, and this fork's 1.3.0 merges that release back: its OpenPBR map export, the DirectX normal map option and its menu and option windows are all here. Where both changed the same thing (shared vertices on export, merged vertices and normals on import) this fork keeps its own version, listed below.
+
 ## What was changed
+
+Mesh data, both ways (1.2.0):
+
+- Export keeps face materials, face corner normals (hard edges, locked normals), the current colour set, every shape of a transform, and instances as one shared mesh. Vertices are shared where every attribute agrees; no tangents are written.
+- Import makes one shape per mesh, merges vertices the file split only for UVs, normals or colours (skin weights and morph deltas stay right), turns the file's normals into hard and soft edges, and brings COLOR_0 back as the current colour set.
+- Material colours are converted between the scene's rendering space (ACEScg) and glTF's linear Rec.709.
 
 Export:
 

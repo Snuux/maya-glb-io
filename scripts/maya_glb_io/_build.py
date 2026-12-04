@@ -1285,6 +1285,9 @@ def _build_shape(gltf, prims, name, materials, parent,
 
     if any(normal is not None for normal in corner_normals):
         _apply_normals(mfn, corners, shared_edges, corner_normals, coord_convert)
+    else:
+        # No NORMAL means flat shading (glTF spec): every edge is hard.
+        _smooth_edges(mfn, [False] * mfn.numEdges)
 
     # COLOR_0 is RGB or RGBA per vertex; Maya keeps colours on face corners.
     colored = [corner for corner, color in enumerate(corner_colors) if color is not None]

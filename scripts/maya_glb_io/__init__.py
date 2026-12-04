@@ -4,4 +4,4 @@ Plug-in entry point lives in ../../plug-ins/maya_glb_io.py.
 This package holds the actual implementation.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"

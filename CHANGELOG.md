@@ -5,6 +5,40 @@ All notable changes to Maya GLB I/O are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-12-05
+
+Merges the original's 1.1.0 ([annomodtutorials/maya-glb-io](https://github.com/annomodtutorials/maya-glb-io),
+which also took in this fork's fixes up to 1.1.2) into this fork's 1.2.0. Where both made the
+same change (shared vertices on export, face corner normals, no tangents, merged vertices
+and the file's normals as hard and soft edges on import), this fork's version is kept: it
+also covers every shape, instances, the current colour set, and keeps skin weights and morph
+deltas apart where they differ. From the original:
+
+### Added
+- Export (OpenPBR): every map with a glTF slot is written: Specular Color and Weight
+  (`KHR_materials_specular`, both factors always written, Unreal reads a missing
+  `specularColorFactor` as black), Specular IOR (`KHR_materials_ior`), Coat
+  (`KHR_materials_clearcoat`), Fuzz (`KHR_materials_sheen`), Transmission
+  (`KHR_materials_transmission`, `KHR_materials_volume`), Thin Film
+  (`KHR_materials_iridescence`), Anisotropy (`KHR_materials_anisotropy`). A map with no glTF
+  slot exports its value with a warning. Their colours are written as stored, not converted
+  like `baseColorFactor`; import reads them as stored too.
+- Export option "Normal maps are OpenGL / DirectX" (`normalMapStyle`): DirectX maps are
+  written as a green-flipped copy; the scene's files are not touched.
+- The GLB I/O menu: Import and Export run with the saved options, an option box next to each
+  opens Maya-style option windows (Reduce keys among the export options); Material Variants
+  and Install Draco Decoder are under Tools.
+- The update dialog lists what is new in the latest release.
+- Import (OpenPBR): `KHR_materials_ior` sets the specular IOR of a material that is not glass.
+
+### Fixed
+- Export: a map plugged into a slot exports factor 1 (OpenPBR: the Base Weight). The slot's
+  evaluated value, often black, was written and multiplied with the map.
+- Export: a roughness-only map with metalness 0 exports `metallicFactor` 0.
+- Export: the normal map is found on whichever normal input is plugged.
+- Import: a map channel whose factor is 0 is not wired (OpenPBR, StingrayPBS, Arnold).
+- Import: a mesh without NORMAL is flat shaded, every edge hard, as glTF specifies.
+
 ## [1.2.0] - 2026-12-02
 
 ### Changed

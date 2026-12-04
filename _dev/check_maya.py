@@ -17,6 +17,7 @@ import os
 import struct
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.normpath(os.path.join(HERE, "..", "scripts")))
@@ -623,6 +624,24 @@ def check_material_colours():
 
     base, emissive = factors(box_with(acescg, "scene-linear Rec.709-sRGB"), "paint_709.glb")
     assert all(close(a, b, 1e-5) for a, b in zip(base, acescg)), base
+
+    # A map in the colour slot: glTF multiplies it by the factor, so that is white.
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    image = os.path.join(OUT, "paint.png")
+    with open(image, "wb") as handle:
+        handle.write(b"\x89PNG\r\n\x1a\n"
+                     + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(b"\x00\xc8\x28\x28"))
+                     + chunk(b"IEND", b""))
+    cube = box_with(acescg, "ACEScg")
+    texture = cmds.shadingNode("file", asTexture=True, name="paintMap")
+    cmds.setAttr(texture + ".fileTextureName", image.replace("\\", "/"), type="string")
+    cmds.connectAttr(texture + ".outColor", "paint.color", force=True)
+    pbr = exported([cube], "paint_map.glb").doc["materials"][0]["pbrMetallicRoughness"]
+    assert "baseColorTexture" in pbr and "baseColorFactor" not in pbr, pbr
     print("material colours ok")
 
 
@@ -901,6 +920,17 @@ def check_cube():
     shape = import_one("cube_default", flat_cube, {"skipMaterials": True})
     assert hard_edges(shape) == 12 and not locked_normals(shape), \
         (hard_edges(shape), locked_normals(shape))
+
+    # No NORMAL in the file means flat shading: every edge is hard.
+    def bare_cube(buffer):
+        prim = flat_cube(buffer)
+        del prim["attributes"]["NORMAL"]
+        return prim
+
+    shape = import_one("cube_bare", bare_cube)
+    assert hard_edges(shape) == 18 and not locked_normals(shape), \
+        (hard_edges(shape), locked_normals(shape))
+    assert_normals(shape, lambda point, face_normal: face_normal)
     print("cube ok")
 
 
