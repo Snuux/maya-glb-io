@@ -5,6 +5,13 @@ All notable changes to Maya GLB I/O are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.2] - 2026-12-22
+
+### Fixed
+
+- Import into a scene that is not in centimeters: meshes and morph targets came in at the wrong
+  size (100 times too small in a scene in meters), while their nodes and animation were right.
+
 ## [1.3.1] - 2026-12-22
 
 ### Fixed

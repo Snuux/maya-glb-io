@@ -461,6 +461,12 @@ def _apply_pivot_options(top_transform, center_pivot, center_on_origin):
         cmds.xform(top_transform, pivots=(cx, cy, cz), worldSpace=True)
 
 
+def _centimetres(lengths):
+    """Lengths in the scene's unit, which is what coord_convert returns and cmds
+    takes, as the centimetres that maya.api and matrix attributes work in."""
+    return [om.MDistance.uiToInternal(length) for length in lengths]
+
+
 def _auto_unit_scale():
     """Return the multiplier needed to convert glTF meters to Maya's scene unit."""
     linear = cmds.currentUnit(query=True, linear=True) or "cm"
@@ -1239,8 +1245,7 @@ def _build_shape(gltf, prims, name, materials, parent,
     points = om.MPointArray()
     for i in kept:
         p = positions[i]
-        x, y, z = coord_convert((p[0], p[1], p[2]))
-        points.append(om.MPoint(x, y, z))
+        points.append(om.MPoint(_centimetres(coord_convert((p[0], p[1], p[2])))))
 
     poly_counts = om.MIntArray(num_tris, 3)
     poly_connects = om.MIntArray(corners)
@@ -1535,7 +1540,7 @@ def _build_morph_targets(targets, name, shape_path, base_points,
             bp = base_points[vi]
             if deltas and vi < len(deltas):
                 d = deltas[vi]
-                dx, dy, dz = coord_convert((d[0], d[1], d[2]))
+                dx, dy, dz = _centimetres(coord_convert((d[0], d[1], d[2])))
                 pts.append(om.MPoint(bp.x + dx, bp.y + dy, bp.z + dz))
             else:
                 pts.append(om.MPoint(bp.x, bp.y, bp.z))
@@ -2057,9 +2062,7 @@ def _apply_skin_to_mesh(shape, joint_names_in_order, old_to_new, skin, job,
         mesh_back = mesh_dag.inclusiveMatrixInverse()
         for old_index, new_index in old_to_new.items():
             inverse_bind = list(skin.inverse_bind_matrices[old_index])
-            # coord_convert answers in the scene's unit, matrices are in cm.
-            inverse_bind[12:15] = [om.MDistance.uiToInternal(value) for value
-                                   in coord_convert(tuple(inverse_bind[12:15]))]
+            inverse_bind[12:15] = _centimetres(coord_convert(tuple(inverse_bind[12:15])))
             cmds.setAttr(
                 "%s.bindPreMatrix[%d]" % (skin_cluster, influence_indices[new_index]),
                 list(mesh_back * om.MMatrix(inverse_bind)), type="matrix")

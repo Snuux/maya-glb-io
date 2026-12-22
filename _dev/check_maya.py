@@ -1028,6 +1028,62 @@ def check_skin_bind_matrix():
     print("skin bind matrix ok")
 
 
+def check_import_units():
+    """A file comes in at one real size whatever unit the scene is in: mesh,
+    morph, skin, animation, cameras, and the options that move the import."""
+    body, root, _ = skinned_box("translated")
+    crate = cmds.polyCube(name="crate", constructionHistory=False)[0]
+    cmds.move(-6, 2, 1, crate)
+    skinned = os.path.join(OUT, "units.glb")
+    exporter.export_nodes(cmds.ls(body, root, crate, long=True), skinned, {
+        "format": "glb", "exportAnimation": True,
+        "clips": [{"name": "bend", "start": 1, "end": 10}]})
+    plain = os.path.join(OUT, "units_plain.glb")
+    exporter.export_nodes(cmds.ls(crate, long=True), plain, {
+        "format": "glb", "exportAnimation": False})
+    camera = write("units_camera.gltf", {
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "eye", "camera": 0, "translation": [0, 0.05, 0.2]}],
+        "cameras": [{"type": "orthographic", "orthographic": {
+            "xmag": 0.5, "ymag": 0.5, "znear": 0.02, "zfar": 7}}]})
+
+    def measured(path, unit, options):
+        cmds.file(new=True, force=True)
+        cmds.currentUnit(linear=unit)
+        importer.import_file(path, dict(IMPORT_OPTIONS, **options))
+        cmds.currentUnit(linear="cm")
+        found = {}
+        for frame in (1, 10):
+            cmds.currentTime(frame)
+            for weight in (0.0, 1.0):
+                for blend in cmds.ls(type="blendShape"):
+                    cmds.setAttr(blend + ".weight[0]", weight)
+                for shape in mesh_shapes():
+                    name = cmds.listRelatives(shape, parent=True)[0]
+                    found[name, frame, weight] = world_points(shape)
+        for shape in cmds.ls(type="camera"):
+            if not cmds.camera(shape, query=True, startupCamera=True):
+                found["camera"] = [
+                    (cmds.getAttr(shape + ".nearClipPlane"), cmds.getAttr(shape + ".farClipPlane"),
+                     cmds.getAttr(shape + ".orthographicWidth")),
+                    cmds.xform(cmds.listRelatives(shape, parent=True)[0], query=True,
+                               worldSpace=True, translation=True)]
+        return found
+
+    for path, options in ((skinned, {}), (skinned, {"dropToFloor": True}),
+                          (plain, {"bakeTransforms": True, "flatten": True}),
+                          (plain, {"centerOnOrigin": True}), (camera, {})):
+        want = measured(path, "cm", options)
+        assert want, path
+        for unit in ("m", "mm", "in"):
+            got = measured(path, unit, options)
+            assert set(got) == set(want), (unit, options)
+            for key in want:
+                off = same_points(got[key], want[key])
+                assert off < 0.001, (unit, options, key, off)
+    print("import units ok")
+
+
 def mesh_shapes():
     return cmds.ls(type="mesh", long=True, noIntermediate=True)
 
@@ -1446,6 +1502,7 @@ def main():
     check_instances()
     check_weld()
     check_skin_bind_matrix()
+    check_import_units()
     print("SUCCESS")
 
 
