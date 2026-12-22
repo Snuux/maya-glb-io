@@ -791,6 +791,243 @@ def check_weld():
     print("weld ok")
 
 
+def skinned_box(case):
+    """A tall box with a morph target on three joints, bound (or left) off the
+    origin the way `case` says; frame 1 is the bind pose, frame 10 is bent."""
+    cmds.file(new=True, force=True)
+    cmds.currentUnit(linear="m" if case == "metres" else "cm")
+    cmds.playbackOptions(minTime=1, maxTime=10)
+    body = cmds.polyCube(name="body", height=4, subdivisionsHeight=4,
+                         constructionHistory=False)[0]
+    wide = cmds.duplicate(body, name="wide")[0]
+    cmds.move(1, 0.5, 0.25, wide + ".vtx[0:1]", relative=True)
+    blend = cmds.blendShape(wide, body)[0]
+    cmds.delete(wide)
+    if case in ("translated", "metres", "moved_back"):
+        cmds.move(3, 1, 0, body)
+    if case == "rotated":
+        cmds.rotate(30, 0, 40, body)
+    if case == "scaled":
+        cmds.scale(2, 1, 0.5, body)
+    if case == "mirrored":
+        cmds.move(3, 0, 0, body)
+        cmds.scale(-1, 1, 1, body)
+    if case == "holds_a_node":
+        cmds.move(3, 0, 0, body)
+        cmds.group(empty=True, name="tag", parent=body)
+        cmds.xform("tag", worldSpace=True, translation=(1, 2, 3))
+    cmds.select(clear=True)
+    joints = [cmds.joint(name="j%d" % i, position=(0, y, 0))
+              for i, y in enumerate((-2, 0, 2))]
+    if case == "rig":
+        cmds.group(body, joints[0], name="rig")
+        cmds.move(3, 0, 0, "rig")
+        cmds.rotate(0, 25, 0, "rig")
+    cmds.skinCluster(joints, body, toSelectedBones=True)
+    cmds.setKeyframe(joints[1] + ".rotateZ", time=1, value=0)
+    cmds.setKeyframe(joints[1] + ".rotateZ", time=10, value=70)
+    if case == "moved_back":
+        for axis in "XY":
+            cmds.setAttr(body + ".translate" + axis, lock=False)
+            cmds.setAttr(body + ".translate" + axis, 0)
+    cmds.currentTime(1)
+    return body, joints[0], blend
+
+
+def world_points(node):
+    """World vertex positions in centimetres."""
+    selection = om.MSelectionList()
+    selection.add(node)
+    path = selection.getDagPath(0)
+    path.extendToShape()
+    return [(p.x, p.y, p.z) for p in om.MFnMesh(path).getPoints(om.MSpace.kWorld)]
+
+
+def same_points(got, want):
+    def farthest(a, b):
+        return max(min(math.dist(p, q) for q in b) for p in a)
+    return max(farthest(got, want), farthest(want, got))
+
+
+def transform_point(matrix, point):
+    """A row vector times a row-major 4x4, which is how glTF's flat list reads."""
+    x, y, z = point
+    return tuple(x * matrix[i] + y * matrix[4 + i] + z * matrix[8 + i] + matrix[12 + i]
+                 for i in range(3))
+
+
+def skinned_points(gltf, frame, weight):
+    """The vertices of the skinned mesh in centimetres, deformed the way an
+    engine does it: morph target, then joints as animated at `frame`."""
+    doc = gltf.doc
+    nodes = [dict(node) for node in doc["nodes"]]
+    animation = doc["animations"][0]
+    for channel in animation["channels"]:
+        sampler = animation["samplers"][channel["sampler"]]
+        times = gltf.read_accessor(sampler["input"])
+        values = gltf.read_accessor(sampler["output"])
+        index = min(range(len(times)), key=lambda i: abs(times[i] - frame / 24.0))
+        assert close(times[index], frame / 24.0), (frame, times)
+        nodes[channel["target"]["node"]][channel["target"]["path"]] = values[index]
+    parents = {child: i for i, node in enumerate(nodes)
+               for child in node.get("children", [])}
+
+    def world(index):
+        node = nodes[index]
+        x, y, z, w = node.get("rotation", (0, 0, 0, 1))
+        sx, sy, sz = node.get("scale", (1, 1, 1))
+        tx, ty, tz = node.get("translation", (0, 0, 0))
+        local = om.MMatrix([
+            sx * (1 - 2 * (y * y + z * z)), sx * 2 * (x * y + z * w), sx * 2 * (x * z - y * w), 0,
+            sy * 2 * (x * y - z * w), sy * (1 - 2 * (x * x + z * z)), sy * 2 * (y * z + x * w), 0,
+            sz * 2 * (x * z + y * w), sz * 2 * (y * z - x * w), sz * (1 - 2 * (x * x + y * y)), 0,
+            tx, ty, tz, 1])
+        return local * world(parents[index]) if index in parents else local
+
+    node = [n for n in nodes if "skin" in n][0]
+    skin = doc["skins"][node["skin"]]
+    matrices = [om.MMatrix(inverse) * world(joint) for joint, inverse in
+                zip(skin["joints"], gltf.read_accessor(skin["inverseBindMatrices"]))]
+    points = []
+    for prim in doc["meshes"][node["mesh"]]["primitives"]:
+        attrs = prim["attributes"]
+        for point, delta, joints, weights in zip(
+                gltf.read_accessor(attrs["POSITION"]),
+                gltf.read_accessor(prim["targets"][0]["POSITION"]),
+                gltf.read_accessor(attrs["JOINTS_0"]),
+                gltf.read_accessor(attrs["WEIGHTS_0"])):
+            moved = [point[i] + weight * delta[i] for i in range(3)]
+            rows = [transform_point(list(matrices[j]), moved) for j in joints]
+            points.append(tuple(100.0 * sum(w * row[i] for w, row in zip(weights, rows))
+                                for i in range(3)))
+    return points
+
+
+def assert_faces_out(gltf):
+    """Every triangle of the box winds outwards and its normals say the same."""
+    for mesh in gltf.doc["meshes"]:
+        for prim in mesh["primitives"]:
+            triangles = corners(gltf, prim)
+            assert all(flat(t) for t in triangles), "normals against the winding"
+            places = [p for t in triangles for p, _ in t]
+            middle = [sum(p[i] for p in places) / len(places) for i in range(3)]
+            for triangle in triangles:
+                out = [sum(p[i] for p, _ in triangle) / 3 - middle[i] for i in range(3)]
+                assert sum(o * n for o, n in zip(out, triangle[0][1])) > 0, "inside out"
+
+
+def assert_shape_faces_out(shape, case):
+    selection = om.MSelectionList()
+    selection.add(shape)
+    mfn = om.MFnMesh(selection.getDagPath(0))
+    points = mfn.getPoints(om.MSpace.kWorld)
+    middle = [sum(p[i] for p in points) / len(points) for i in range(3)]
+    for face in range(mfn.numPolygons):
+        ids = mfn.getPolygonVertices(face)
+        normal = mfn.getPolygonNormal(face, om.MSpace.kWorld)
+        out = [sum(points[v][i] for v in ids) / len(ids) - middle[i] for i in range(3)]
+        assert sum(o * normal[i] for i, o in enumerate(out)) > 0, (case, "inside out", face)
+
+
+def assert_bound_where_the_joints_are(case):
+    """Each bind matrix is the inverse of its joint at the bind pose, as Maya's
+    own binding leaves it, so tools that read the bind pose from it agree."""
+    skin = cmds.ls(type="skinCluster")[0]
+    for joint in cmds.skinCluster(skin, query=True, influence=True):
+        plug = cmds.listConnections(joint + ".worldMatrix[0]", plugs=True,
+                                    type="skinCluster")[0]
+        bound = cmds.getAttr(plug.replace(".matrix[", ".bindPreMatrix["))
+        world = om.MMatrix(cmds.getAttr(joint + ".worldMatrix[0]"))
+        assert (om.MMatrix(bound) * world).isEquivalent(om.MMatrix(), 1e-4), (case, joint)
+
+
+def check_skin_bind_matrix():
+    """A skin bound with its mesh off the origin lands where Maya shows it."""
+    poses = [(frame, weight) for frame in (1, 10) for weight in (0.0, 1.0)]
+    for case in ("plain", "translated", "rotated", "scaled", "mirrored", "metres",
+                 "rig", "moved_back", "holds_a_node"):
+        body, root, blend = skinned_box(case)
+        out = os.path.join(OUT, "bind_%s.glb" % case)
+        exporter.export_nodes(cmds.ls(body, root, long=True), out, {
+            "format": "glb", "exportAnimation": True,
+            "clips": [{"name": "bend", "start": 1, "end": 10}]})
+        gltf = read(out)
+
+        # A mesh moved since the bind is written where it was bound: glTF has
+        # nowhere to keep a move that a skinned mesh made on its own.
+        if case == "moved_back":
+            cmds.setAttr(body + ".translateX", 3)
+            cmds.setAttr(body + ".translateY", 1)
+        want = {}
+        for frame, weight in poses:
+            cmds.currentTime(frame)
+            cmds.setAttr(blend + ".weight[0]", weight)
+            want[frame, weight] = world_points(body)
+            off = same_points(skinned_points(gltf, frame, weight), want[frame, weight])
+            assert off < 0.01, (case, frame, weight, off)
+        cmds.currentTime(1)
+        assert_faces_out(gltf)
+        tag = cmds.objExists("tag") and cmds.xform("tag", query=True, worldSpace=True,
+                                                   translation=True)
+
+        cmds.file(new=True, force=True)
+        cmds.currentUnit(linear="cm")
+        importer.import_file(out, dict(IMPORT_OPTIONS))
+        shape = [s for s in mesh_shapes() if cmds.listConnections(s, type="skinCluster")][0]
+        blend = cmds.ls(type="blendShape")[0]
+        for frame, weight in poses:
+            cmds.currentTime(frame)
+            cmds.setAttr(blend + ".weight[0]", weight)
+            off = same_points(world_points(shape), want[frame, weight])
+            assert off < 0.01, (case, "imported", frame, weight, off)
+        cmds.currentTime(1)
+        cmds.setAttr(blend + ".weight[0]", 0)
+        assert_shape_faces_out(shape, case)
+        if case != "holds_a_node":
+            assert_bound_where_the_joints_are(case)
+        if tag:
+            got = cmds.xform("tag", query=True, worldSpace=True, translation=True)
+            assert math.dist(got, tag) < 0.01, (case, "child of the mesh", got, tag)
+
+    # In a scene in metres the bind matrices are still Maya's centimetres: at
+    # the bind pose the skin must not move the mesh it was given.
+    cmds.file(new=True, force=True)
+    cmds.currentUnit(linear="m")
+    importer.import_file(os.path.join(OUT, "bind_plain.glb"), dict(IMPORT_OPTIONS))
+    cmds.currentTime(1)
+    shape = [s for s in mesh_shapes() if cmds.listConnections(s, type="skinCluster")][0]
+    skin = cmds.ls(type="skinCluster")[0]
+    deformed = world_points(shape)
+    cmds.setAttr(skin + ".envelope", 0)
+    off = same_points(deformed, world_points(shape))
+    assert off < 0.01, ("metre scene", off)
+    cmds.currentUnit(linear="cm")
+
+    # The same vertex code bakes unskinned meshes under applyTransforms.
+    cmds.file(new=True, force=True)
+    box = cmds.polyCube(name="box", constructionHistory=False)[0]
+    wide = cmds.duplicate(box, name="wide")[0]
+    cmds.move(1, 0, 0, wide + ".vtx[0]", relative=True)
+    blend = cmds.blendShape(wide, box)[0]
+    cmds.delete(wide)
+    cmds.rotate(0, 90, 0, box)
+    cmds.scale(-1, 1, 1, box)
+    out = os.path.join(OUT, "baked.glb")
+    exporter.export_nodes(cmds.ls(box, long=True), out, {
+        "format": "glb", "exportAnimation": False, "applyTransforms": True})
+    gltf = read(out)
+    assert_faces_out(gltf)
+    prim = gltf.doc["meshes"][0]["primitives"][0]
+    moved = [tuple(100.0 * (p[i] + d[i]) for i in range(3)) for p, d in zip(
+        gltf.read_accessor(prim["attributes"]["POSITION"]),
+        gltf.read_accessor(prim["targets"][0]["POSITION"]))]
+    cmds.setAttr(blend + ".weight[0]", 1)
+    off = same_points(moved, world_points(box))
+    assert off < 0.01, off
+    cmds.currentUnit(linear="cm")
+    print("skin bind matrix ok")
+
+
 def mesh_shapes():
     return cmds.ls(type="mesh", long=True, noIntermediate=True)
 
@@ -1208,6 +1445,7 @@ def main():
     check_shapes()
     check_instances()
     check_weld()
+    check_skin_bind_matrix()
     print("SUCCESS")
 
 

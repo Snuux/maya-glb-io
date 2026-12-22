@@ -1933,7 +1933,8 @@ def _build_skins(gltf, skin_jobs, name_prefix, coord_convert, node_to_maya=None)
                 )
                 continue
             try:
-                _apply_skin_to_mesh(shape, resolved, old_to_new, skin, job)
+                _apply_skin_to_mesh(shape, resolved, old_to_new, skin, job,
+                                    coord_convert)
             except Exception as e:
                 om.MGlobal.displayError(
                     "[glb_io] skinCluster on '%s' failed: %s" % (shape, e)
@@ -1942,7 +1943,8 @@ def _build_skins(gltf, skin_jobs, name_prefix, coord_convert, node_to_maya=None)
     return new_tops
 
 
-def _apply_skin_to_mesh(shape, joint_names_in_order, old_to_new, skin, job):
+def _apply_skin_to_mesh(shape, joint_names_in_order, old_to_new, skin, job,
+                        coord_convert):
     """Bind the mesh SHAPE `shape` to `joint_names_in_order` and apply the glTF
     per-vertex weights with the bulk MFnSkinCluster.setWeights API.
 
@@ -1957,6 +1959,19 @@ def _apply_skin_to_mesh(shape, joint_names_in_order, old_to_new, skin, job):
     own JOINTS_n/WEIGHTS_n (in `job`), so each shape is bound independently.
     """
     n_resolved = len(joint_names_in_order)
+
+    msel = om.MSelectionList()
+    msel.add(shape)
+    mesh_dag = msel.getDagPath(0)
+
+    # glTF ignores the node transform of a skinned mesh, so it goes to the
+    # origin and Maya's bind matrices can be the file's own. A node that holds
+    # other nodes, or is a joint itself, has to stay where it is.
+    transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
+    if (cmds.nodeType(transform) == "transform"
+            and not cmds.listRelatives(transform, children=True, type="transform")):
+        cmds.setAttr(transform + ".inheritsTransform", False)
+        cmds.xform(transform, matrix=list(om.MMatrix()))
 
     # toSelectedBones=True binds only the joints we pass in. bindMethod=0
     # (closest-distance) is irrelevant — we overwrite every weight immediately.
@@ -2034,11 +2049,22 @@ def _apply_skin_to_mesh(shape, joint_names_in_order, old_to_new, skin, job):
         jdag = jsel.getDagPath(0)
         influence_indices.append(mfn_skin.indexForInfluenceObject(jdag))
 
-    # ----- Mesh dag path + all-vertex component -----------------------------
-    msel = om.MSelectionList()
-    msel.add(shape)
-    mesh_dag = msel.getDagPath(0)
+    # ----- Bind matrices -----------------------------------------------------
+    # glTF skins a vertex by the file's inverse bind matrix alone. Maya also
+    # multiplies it by the matrix the mesh stands at, identity unless the node
+    # had to stay, so that one is taken back out.
+    if skin.inverse_bind_matrices:
+        mesh_back = mesh_dag.inclusiveMatrixInverse()
+        for old_index, new_index in old_to_new.items():
+            inverse_bind = list(skin.inverse_bind_matrices[old_index])
+            # coord_convert answers in the scene's unit, matrices are in cm.
+            inverse_bind[12:15] = [om.MDistance.uiToInternal(value) for value
+                                   in coord_convert(tuple(inverse_bind[12:15]))]
+            cmds.setAttr(
+                "%s.bindPreMatrix[%d]" % (skin_cluster, influence_indices[new_index]),
+                list(mesh_back * om.MMatrix(inverse_bind)), type="matrix")
 
+    # ----- All-vertex component ----------------------------------------------
     comp_fn = om.MFnSingleIndexedComponent()
     comp = comp_fn.create(om.MFn.kMeshVertComponent)
     comp_fn.setCompleteData(vertex_count)

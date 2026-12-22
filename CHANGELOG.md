@@ -5,6 +5,14 @@ All notable changes to Maya GLB I/O are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.1] - 2026-12-22
+
+### Fixed
+
+- A skinned mesh that was off the origin, turned or scaled when it was bound now exports where
+  Maya shows it (the skin's bind matrix is written into the vertices). On import a skinned
+  mesh stands at the origin and takes its bind pose from the file, so it lands there too.
+
 ## [1.3.0] - 2026-12-05
 
 Merges the original's 1.1.0 ([annomodtutorials/maya-glb-io](https://github.com/annomodtutorials/maya-glb-io),

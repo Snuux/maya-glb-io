@@ -432,6 +432,11 @@ class _SceneBuilder(object):
                     skin["influences"].append(joint)
                     skin["bind_pre_matrices"].append(matrix)
                 slots.append(skin["influences"].index(joint))
+            # glTF has no bind shape matrix and ignores the node transform of a
+            # skinned mesh, so the matrix the skin was bound with goes into the
+            # vertices. The inverse bind matrices stay the joints' own.
+            if not skin_info["geom_matrix"].isEquivalent(om.MMatrix()):
+                world_mat = skin_info["geom_matrix"]
 
         # Morph (blendShape) detection. Per-(original)-vertex POSITION deltas for
         # each blendShape target; reused across every primitive of this mesh.
@@ -452,6 +457,12 @@ class _SceneBuilder(object):
                 "shape of its transform; writing it without them" % shape_full
             )
             morph_info = None
+        if morph_info and world_mat is not None:
+            morph_info["deltas"] = [
+                {vid: tuple(om.MVector(*delta) * world_mat)
+                 for vid, delta in deltas.items()}
+                for deltas in morph_info["deltas"]
+            ]
 
         # We need the original mesh vertex id per written vertex whenever
         # skin OR morph export is active (both map per-original-vertex data onto
@@ -599,6 +610,10 @@ class _SceneBuilder(object):
         if not positions:
             return None
 
+        # A mirroring matrix turns every triangle inside out.
+        if world_mat is not None and world_mat.det3x3() < 0:
+            indices[1::3], indices[2::3] = indices[2::3], indices[1::3]
+
         return GX.Primitive(
             positions=positions,
             indices=indices,
@@ -621,6 +636,7 @@ class _SceneBuilder(object):
           {
             "influences"        : [joint full path, ...],   # influence order
             "bind_pre_matrices" : [(16 floats Maya row-major), ...],
+            "geom_matrix"       : MMatrix of the mesh when the skin was bound,
             "per_vertex"        : [ [(infl_idx, w), ...up to 4], ... ],
           }
         per_vertex is indexed by ORIGINAL mesh vertex id.
@@ -720,6 +736,7 @@ class _SceneBuilder(object):
         return {
             "influences": influences,
             "bind_pre_matrices": bind_pre,
+            "geom_matrix": om.MMatrix(cmds.getAttr(sc + ".geomMatrix")),
             "per_vertex": per_vertex,
         }
 
